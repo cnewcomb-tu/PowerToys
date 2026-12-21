@@ -19,7 +19,7 @@ namespace BgcodePreviewHandlerUnitTests
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2201:Do not raise reserved exception types", Justification = "new Exception() is fine in test projects.")]
     public class BgcodePreviewHandlerTest
     {
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("HelperFiles/sample.bgcode")]
         public void BgcodePreviewHandlerControlAddsControlsToFormWhenDoPreviewIsCalled(string filePath)
         {
@@ -52,6 +52,7 @@ namespace BgcodePreviewHandlerUnitTests
                 // Act
                 bgcodePreviewHandlerControl.DoPreview(mockStream.Object);
                 var textBox = bgcodePreviewHandlerControl.Controls[0] as RichTextBox;
+                Assert.IsNotNull(textBox);
 
                 // Assert
                 Assert.IsFalse(string.IsNullOrWhiteSpace(textBox.Text));

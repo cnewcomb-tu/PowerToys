@@ -18,7 +18,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
 {
     private const int IntMax = int.MaxValue;
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(null)]
     [DataRow("")]
     [DataRow("  ")]
@@ -28,7 +28,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.IsTrue(!CalculateHelper.InputValid(input));
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("test")]
     [DataRow("[10,10]")] // '[10,10]' is interpreted as array by mages engine
     public void Interpret_NoResult_WhenCalled(string input)
@@ -75,12 +75,49 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
             ["log10 (3)", 0.47712125471966M],
 
             ["cosh(0)", 1M],
+
+            // Inverse trigonometric/hyperbolic functions must evaluate, not just
+            // pass input validation (regression test: the names were left unmapped
+            // after the mages -> exprtk migration and produced a parse error).
+            ["arcsin(0.5)", 0.523598775598299M],
+            ["arccos(0.5)", 1.047197551196598M],
+            ["arctan(1)", 0.785398163397448M],
+            ["arsinh(1)", 0.881373587019543M],
+            ["arcosh(2)", 1.316957896924817M],
+            ["artanh(0.5)", 0.549306144334055M],
+
+            // Reciprocal trigonometric/hyperbolic functions and their inverses
+            ["cot(1)", 0.642092615934331M],
+            ["sec(1)", 1.850815717680925M],
+            ["csc(1)", 1.188395105778121M],
+            ["cot(pi/4)", 1M],
+            ["sec(0)", 1M],
+            ["csc(pi/2)", 1M],
+            ["coth(1)", 1.313035285499331M],
+            ["sech(0)", 1M],
+            ["csch(1)", 0.850918128239322M],
+            ["arccot(1)", 0.785398163397448M],
+            ["arccot(0)", 1.570796326794897M],
+            ["arccot(-1)", 2.356194490192345M], // continuous (0, pi) branch
+            ["arcsec(2)", 1.047197551196598M],
+            ["arccsc(2)", 0.523598775598299M],
+            ["arcoth(2)", 0.549306144334055M],
+            ["arsech(1)", 0M],
+            ["arcsch(1)", 0.881373587019543M],
+
+            // n-th logarithm and n-th root
+            ["logn(8, 2)", 3M],
+            ["logn(81, 3)", 4M],
+            ["root(27, 3)", 3M],
+            ["root(2, 2)", 1.414213562373095M],
+            ["root(-27, 3)", -3M],
+
             ["1*10^(-5)", 0.00001M],
             ["1*10^(-15)", 0.0000000000000001M],
             ["1*10^(-16)", 0M],
         ];
 
-    [DataTestMethod]
+    [TestMethod]
     [DynamicData(nameof(Interpret_NoErrors_WhenCalledWithRounding_Data))]
     public void Interpret_NoErrors_WhenCalledWithRounding(string input, decimal expectedResult)
     {
@@ -91,7 +128,6 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         var result = CalculateEngine.Interpret(settings, input, CultureInfo.InvariantCulture, out _);
 
         // Assert
-        Assert.IsNotNull(result);
         Assert.AreEqual(CalculateEngine.FormatMax15Digits(expectedResult, new CultureInfo("en-US")), result.RoundedResult);
     }
 
@@ -102,7 +138,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         ];
 
     [DynamicData(nameof(Interpret_GreaterPrecision_WhenCalled_Data))]
-    [DataTestMethod]
+    [TestMethod]
     public void Interpret_GreaterPrecision_WhenCalled(string input, decimal expectedResult)
     {
         // Arrange
@@ -113,7 +149,6 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         var result = CalculateEngine.Interpret(settings, input, CultureInfo.InvariantCulture, out _);
 
         // Assert
-        Assert.IsNotNull(result);
         Assert.AreEqual(expectedResult, result.Result);
     }
 
@@ -124,7 +159,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
             ["4.5/3", 1.5M, "de-DE"],
         ];
 
-    [DataTestMethod]
+    [TestMethod]
     [DynamicData(nameof(Interpret_DifferentCulture_WhenCalled_Data))]
     public void Interpret_DifferentCulture_WhenCalled(string input, decimal expectedResult, string cultureName)
     {
@@ -136,11 +171,10 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         var result = CalculateEngine.Interpret(settings, input, cultureInfo, out _);
 
         // Assert
-        Assert.IsNotNull(result);
         Assert.AreEqual(CalculateEngine.Round(expectedResult), result.RoundedResult);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("log(3)", true)]
     [DataRow("ln(3)", true)]
     [DataRow("log2(3)", true)]
@@ -164,6 +198,23 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
     [DataRow("sinh(1)", true)]
     [DataRow("tanh(0)", true)]
     [DataRow("artanh(pi/2)", true)]
+    [DataRow("cot(1)", true)]
+    [DataRow("sec(1)", true)]
+    [DataRow("csc(1)", true)]
+    [DataRow("arccot(1)", true)]
+    [DataRow("arcsec(2)", true)]
+    [DataRow("arccsc(2)", true)]
+    [DataRow("coth(1)", true)]
+    [DataRow("sech(1)", true)]
+    [DataRow("csch(1)", true)]
+    [DataRow("arcoth(2)", true)]
+    [DataRow("arsech(1)", true)]
+    [DataRow("arcsch(1)", true)]
+    [DataRow("logn(8, 2)", true)]
+    [DataRow("root(27, 3)", true)]
+    [DataRow("cot", false)]
+    [DataRow("sec", false)]
+    [DataRow("csc", false)]
     [DataRow("cosh", false)]
     [DataRow("cos", false)]
     [DataRow("abs", false)]
@@ -184,7 +235,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.AreEqual(valid, result);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("1-1")]
     [DataRow("sin(0)")]
     [DataRow("sinh(0)")]
@@ -198,7 +249,6 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         var result = CalculateEngine.Interpret(settings, input, CultureInfo.InvariantCulture, out _);
 
         // Assert
-        Assert.IsNotNull(result);
         Assert.AreEqual(0.0M, result.Result);
     }
 
@@ -210,13 +260,17 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
             ["(2+3)!", 120M],
             ["sign(-2)", -1M],
             ["sign(2)", +1M],
+            ["sgn(-2)", -1M],
+            ["sgn(2)", +1M],
+            ["sign(sqrt(-1))", 0M],
+            ["sgn(sqrt(-1))", 0M],
             ["abs(-2)", 2M],
             ["abs(2)", 2M],
             ["0+(1*2)/(0+1)", 2M], // Validate that division by "(0+1)" is not interpret as division by zero.
             ["0+(1*2)/0.5", 4M], // Validate that division by number with decimal digits is not interpret as division by zero.
         ];
 
-    [DataTestMethod]
+    [TestMethod]
     [DynamicData(nameof(Interpret_MustReturnExpectedResult_WhenCalled_Data))]
     public void Interpret_MustReturnExpectedResult_WhenCalled(string input, decimal expectedResult)
     {
@@ -228,7 +282,6 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         var result = CalculateEngine.Interpret(settings, input, new CultureInfo("en-us", false), out _);
 
         // Assert
-        Assert.IsNotNull(result);
         Assert.AreEqual(expectedResult, result.Result);
     }
 
@@ -241,7 +294,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
             ["1E3-1E3/1.5", "en-US", 333.333333333333371M],
         ];
 
-    [DataTestMethod]
+    [TestMethod]
     [DynamicData(nameof(Interpret_TestScientificNotation_WhenCalled_Data))]
     public void Interpret_TestScientificNotation_WhenCalled(string input, string sourceCultureName, decimal expectedResult)
     {
@@ -255,11 +308,10 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         var result = CalculateEngine.Interpret(settings, translatedInput, new CultureInfo("en-US", false), out _);
 
         // Assert
-        Assert.IsNotNull(result);
         Assert.AreEqual(expectedResult, result.Result);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("sin(90)", "sin((pi / 180) * (90))")]
     [DataRow("arcsin(0.5)", "(180 / pi) * (arcsin(0.5))")]
     [DataRow("sin(sin(30))", "sin((pi / 180) * (sin((pi / 180) * (30))))")]
@@ -280,6 +332,15 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
     [DataRow("cos(1/2)", "cos((pi / 180) * (1/2))")]
     [DataRow("sin ( 90 )", "sin ((pi / 180) * ( 90 ))")]
     [DataRow("cos(arcsin(sin(45)))", "cos((pi / 180) * ((180 / pi) * (arcsin(sin((pi / 180) * (45))))))")]
+    [DataRow("cot(45)", "cot((pi / 180) * (45))")]
+    [DataRow("sec(60)", "sec((pi / 180) * (60))")]
+    [DataRow("csc(30)", "csc((pi / 180) * (30))")]
+    [DataRow("arccot(1)", "(180 / pi) * (arccot(1))")]
+    [DataRow("arcsec(2)", "(180 / pi) * (arcsec(2))")]
+    [DataRow("arccsc(2)", "(180 / pi) * (arccsc(2))")]
+    [DataRow("sec(arcsec(2))", "sec((pi / 180) * ((180 / pi) * (arcsec(2))))")]
+    [DataRow("coth(1)", "coth(1)")] // hyperbolic functions take no angle argument
+    [DataRow("arcoth(2)", "arcoth(2)")]
     public void UpdateTrigFunctions_Degrees(string input, string expectedResult)
     {
         // Call UpdateTrigFunctions in degrees mode
@@ -290,7 +351,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.AreEqual(expectedResult, result);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("sin(90)", "sin((pi / 200) * (90))")]
     [DataRow("arcsin(0.5)", "(200 / pi) * (arcsin(0.5))")]
     [DataRow("sin(sin(30))", "sin((pi / 200) * (sin((pi / 200) * (30))))")]
@@ -311,6 +372,15 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
     [DataRow("cos(1/2)", "cos((pi / 200) * (1/2))")]
     [DataRow("sin ( 90 )", "sin ((pi / 200) * ( 90 ))")]
     [DataRow("cos(arcsin(sin(45)))", "cos((pi / 200) * ((200 / pi) * (arcsin(sin((pi / 200) * (45))))))")]
+    [DataRow("cot(50)", "cot((pi / 200) * (50))")]
+    [DataRow("sec(50)", "sec((pi / 200) * (50))")]
+    [DataRow("csc(50)", "csc((pi / 200) * (50))")]
+    [DataRow("arccot(1)", "(200 / pi) * (arccot(1))")]
+    [DataRow("arcsec(2)", "(200 / pi) * (arcsec(2))")]
+    [DataRow("arccsc(2)", "(200 / pi) * (arccsc(2))")]
+    [DataRow("sec(arcsec(2))", "sec((pi / 200) * ((200 / pi) * (arcsec(2))))")]
+    [DataRow("coth(1)", "coth(1)")] // hyperbolic functions take no angle argument
+    [DataRow("arcoth(2)", "arcoth(2)")]
     public void UpdateTrigFunctions_Gradians(string input, string expectedResult)
     {
         // Call UpdateTrigFunctions in gradians mode
@@ -321,7 +391,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.AreEqual(expectedResult, result);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("rad(30)", "(180 / pi) * (30)")]
     [DataRow("rad( 30 )", "(180 / pi) * ( 30 )")]
     [DataRow("deg(30)", "(30)")]
@@ -350,7 +420,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.AreEqual(expectedResult, result);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("rad(30)", "(30)")]
     [DataRow("rad( 30 )", "( 30 )")]
     [DataRow("deg(30)", "(pi / 180) * (30)")]
@@ -379,7 +449,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.AreEqual(expectedResult, result);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("rad(30)", "(200 / pi) * (30)")]
     [DataRow("rad( 30 )", "(200 / pi) * ( 30 )")]
     [DataRow("deg(30)", "(10 / 9) * (30)")]
@@ -408,7 +478,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.AreEqual(expectedResult, result);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("171!")]
     [DataRow("1000!")]
     public void Interpret_ReturnsOutOfBoundsError_WhenValueOverflowsDecimal(string input)
@@ -420,9 +490,11 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.AreEqual(Properties.Resources.calculator_not_covert_to_decimal, error);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("exp(99999)")]
     [DataRow("-exp(99999)")]
+    [DataRow("cot(0)")]
+    [DataRow("csch(0)")]
     public void Interpret_ReturnsOutOfBoundsError_WhenResultIsInfinity(string input)
     {
         var settings = new Settings();
@@ -433,7 +505,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.AreEqual(Properties.Resources.calculator_not_covert_to_decimal, error);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("1 2")]
     public void Interpret_ReturnsExpressionNotCompleteError_WhenExpressionIsInvalid(string input)
     {
@@ -456,11 +528,13 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.AreEqual(Properties.Resources.calculator_not_a_number, error);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("factorial(-1)")]
     [DataRow("factorial(0.5)")]
     [DataRow("factorial(sqrt(-1))")]
-    [DataRow("sign(sqrt(-1))")]
+    [DataRow("arcsin(2)")] // inverse sine/cosine are undefined outside [-1, 1]
+    [DataRow("arcsec(0.5)")] // inverse secant/cosecant are undefined inside (-1, 1)
+    [DataRow("arcoth(0.5)")] // inverse hyperbolic cotangent is undefined inside [-1, 1]
     public void Interpret_ReturnsNotANumberError_WhenCustomFunctionArgumentInvalid(string input)
     {
         var settings = new Settings();
@@ -529,7 +603,7 @@ public class ExtendedCalculatorParserTests : CommandPaletteUnitTestBase
         Assert.IsTrue(value >= 0M && value < IntMax, $"randi({IntMax}) result {value} was out of range");
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("randi(0)")]
     [DataRow("randi(0.5)")]
     [DataRow("randi(-1)")]

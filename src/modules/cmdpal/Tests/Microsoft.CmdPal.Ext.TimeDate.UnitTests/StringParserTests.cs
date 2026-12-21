@@ -12,8 +12,8 @@ namespace Microsoft.CmdPal.Ext.TimeDate.UnitTests;
 [TestClass]
 public class StringParserTests
 {
-    private CultureInfo originalCulture;
-    private CultureInfo originalUiCulture;
+    private CultureInfo originalCulture = null!;
+    private CultureInfo originalUiCulture = null!;
 
     [TestInitialize]
     public void Setup()
@@ -25,7 +25,7 @@ public class StringParserTests
         CultureInfo.CurrentUICulture = new CultureInfo("en-us", false);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("10/29/2022 17:05:10", true, "G", "10/29/2022 5:05:10 PM")]
     [DataRow("Saturday, October 29, 2022 5:05:10 PM", true, "G", "10/29/2022 5:05:10 PM")]
     [DataRow("10/29/2022", true, "d", "10/29/2022")]
@@ -62,7 +62,7 @@ public class StringParserTests
     public void ConvertStringToDateTime(string typedString, bool expectedBool, string stringType, string expectedString)
     {
         // Act
-        var boolResult = TimeAndDateHelper.ParseStringAsDateTime(in typedString, out DateTime result, out _);
+        var boolResult = DateTimeInputParser.ParseStringAsDateTime(in typedString, out DateTime result, out _);
 
         // Assert
         Assert.AreEqual(expectedBool, boolResult);
@@ -87,7 +87,7 @@ public class StringParserTests
         foreach (var (input, expectedSuccess) in testCases)
         {
             // Act
-            var result = TimeAndDateHelper.ParseStringAsDateTime(in input, out DateTime dateTime, out var errorMessage);
+            var result = DateTimeInputParser.ParseStringAsDateTime(in input, out DateTime dateTime, out var errorMessage);
 
             // Assert
             Assert.AreEqual(expectedSuccess, result, $"Failed for input: {input}");
@@ -105,7 +105,7 @@ public class StringParserTests
         var unixTimestamp = "u1640995200"; // 2022-01-01 00:00:00 UTC
 
         // Act
-        var result = TimeAndDateHelper.ParseStringAsDateTime(in unixTimestamp, out DateTime dateTime, out var errorMessage);
+        var result = DateTimeInputParser.ParseStringAsDateTime(in unixTimestamp, out DateTime dateTime, out var errorMessage);
 
         // Assert
         Assert.IsTrue(result, "Unix timestamp parsing should succeed");
@@ -119,7 +119,7 @@ public class StringParserTests
         var fileTime = "ft132857664000000000"; // Some valid file time
 
         // Act
-        var result = TimeAndDateHelper.ParseStringAsDateTime(in fileTime, out DateTime dateTime, out var errorMessage);
+        var result = DateTimeInputParser.ParseStringAsDateTime(in fileTime, out DateTime dateTime, out var errorMessage);
 
         // Assert
         Assert.IsTrue(result, "File time parsing should succeed");

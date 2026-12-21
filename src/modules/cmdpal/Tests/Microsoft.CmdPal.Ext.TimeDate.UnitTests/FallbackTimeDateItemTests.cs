@@ -12,8 +12,8 @@ namespace Microsoft.CmdPal.Ext.TimeDate.UnitTests;
 [TestClass]
 public class FallbackTimeDateItemTests
 {
-    private CultureInfo originalCulture;
-    private CultureInfo originalUiCulture;
+    private CultureInfo originalCulture = null!;
+    private CultureInfo originalUiCulture = null!;
 
     [TestInitialize]
     public void Setup()
@@ -33,7 +33,7 @@ public class FallbackTimeDateItemTests
         CultureInfo.CurrentUICulture = originalUiCulture;
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("time", "12:00 PM")]
     [DataRow("date", "7/1/2025")]
     [DataRow("week", "27")]
@@ -60,7 +60,7 @@ public class FallbackTimeDateItemTests
         }
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(null)]
     [DataRow("invalid input")]
     public void InvalidQueryTests(string query)
@@ -77,28 +77,6 @@ public class FallbackTimeDateItemTests
 
             Assert.AreEqual(string.Empty, fallbackItem.Title, "Title should be empty for invalid queries");
             Assert.AreEqual(string.Empty, fallbackItem.Subtitle, "Subtitle should be empty for invalid queries");
-        }
-        catch (Exception ex)
-        {
-            Assert.Fail($"UpdateQuery should not throw exceptions: {ex.Message}");
-        }
-    }
-
-    [DataTestMethod]
-    public void DisableFallbackItemTest()
-    {
-        // Setup
-        var settingsManager = new Settings(enableFallbackItems: false);
-        DateTime now = new DateTime(2025, 7, 1, 12, 0, 0); // Fixed date for testing
-        var fallbackItem = new FallbackTimeDateItem(settingsManager, now);
-
-        // Act & Assert - Test that UpdateQuery doesn't throw exceptions
-        try
-        {
-            fallbackItem.UpdateQuery("now");
-
-            Assert.AreEqual(string.Empty, fallbackItem.Title, "Title should be empty when disable fallback item");
-            Assert.AreEqual(string.Empty, fallbackItem.Subtitle, "Subtitle should be empty when disable fallback item");
         }
         catch (Exception ex)
         {

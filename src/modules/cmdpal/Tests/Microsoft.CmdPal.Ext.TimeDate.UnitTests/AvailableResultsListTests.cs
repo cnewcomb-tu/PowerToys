@@ -13,8 +13,8 @@ namespace Microsoft.CmdPal.Ext.TimeDate.UnitTests;
 [TestClass]
 public class AvailableResultsListTests
 {
-    private CultureInfo originalCulture;
-    private CultureInfo originalUiCulture;
+    private CultureInfo originalCulture = null!;
+    private CultureInfo originalUiCulture = null!;
 
     [TestInitialize]
     public void Setup()
@@ -47,7 +47,7 @@ public class AvailableResultsListTests
         }
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("time", "10:30 PM")]
     [DataRow("date", "3/2/2022")]
     [DataRow("date and time", "3/2/2022 10:30 PM")]
@@ -171,7 +171,7 @@ public class AvailableResultsListTests
         Assert.IsTrue(results2.Count > 0);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("time", "10:30 PM")]
     [DataRow("date", "Wednesday, March 2, 2022")]
     [DataRow("date and time", "Wednesday, March 2, 2022 10:30 PM")]
@@ -207,7 +207,7 @@ public class AvailableResultsListTests
         Assert.AreEqual(expectedResult, result?.Value);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("time", "10:30:45 PM")]
     [DataRow("date", "3/2/2022")]
     [DataRow("date and time", "3/2/2022 10:30:45 PM")]
@@ -243,7 +243,7 @@ public class AvailableResultsListTests
         Assert.AreEqual(expectedResult, result?.Value);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("time", "10:30:45 PM")]
     [DataRow("date", "Wednesday, March 2, 2022")]
     [DataRow("date and time", "Wednesday, March 2, 2022 10:30:45 PM")]
@@ -279,7 +279,7 @@ public class AvailableResultsListTests
         Assert.AreEqual(expectedResult, result?.Value);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("time utc", "t")]
     [DataRow("date and time utc", "g")]
     [DataRow("ISO 8601 UTC", "yyyy-MM-ddTHH:mm:ss")]
@@ -300,7 +300,7 @@ public class AvailableResultsListTests
         Assert.AreEqual(expectedResult, result?.Value);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("time utc", "t")]
     [DataRow("date and time utc", "f")]
     [DataRow("ISO 8601 UTC", "yyyy-MM-ddTHH:mm:ss")]
@@ -321,7 +321,7 @@ public class AvailableResultsListTests
         Assert.AreEqual(expectedResult, result?.Value);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("time utc", "T")]
     [DataRow("date and time utc", "G")]
     [DataRow("ISO 8601 UTC", "yyyy-MM-ddTHH:mm:ss")]
@@ -342,7 +342,7 @@ public class AvailableResultsListTests
         Assert.AreEqual(expectedResult, result?.Value);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("time utc", "T")]
     [DataRow("date and time utc", "F")]
     [DataRow("ISO 8601 UTC", "yyyy-MM-ddTHH:mm:ss")]
@@ -415,6 +415,28 @@ public class AvailableResultsListTests
     }
 
     [TestMethod]
+    public void ExplicitOffset_PreservesOffsetSensitiveFormats()
+    {
+        var time = new DateTimeOffset(2025, 7, 1, 14, 5, 6, TimeSpan.FromHours(-7));
+        var results = AvailableResultsList.GetList(true, new Settings(), currentTime: time);
+
+        Assert.AreEqual("2025-07-01T14:05:06-07:00", results.Single(x => x.Label == Resources.Microsoft_plugin_timedate_Iso8601Zone).Value);
+        Assert.AreEqual("Tue, 01 Jul 2025 21:05:06 GMT", results.Single(x => x.Label == Resources.Microsoft_plugin_timedate_Rfc1123).Value);
+        Assert.AreEqual("133958775060000000", results.Single(x => x.Label == Resources.Microsoft_plugin_timedate_WindowsFileTime).Value);
+    }
+
+    [TestMethod]
+    public void CustomClockDetailResult_PreservesExplicitOffset()
+    {
+        var time = new DateTimeOffset(2025, 7, 1, 14, 5, 6, TimeSpan.FromHours(-7));
+        var settings = new Settings(customFormats: ["TestFormat1=HH:mm zzz"]);
+
+        var result = TimeDateCalculator.ExecuteSearch(settings, string.Empty, time).Single(x => x.Subtitle == "TestFormat1");
+
+        Assert.AreEqual("14:05 -07:00", result.Title);
+    }
+
+    [TestMethod]
     public void ValidateEraResult()
     {
         // Setup
@@ -448,7 +470,7 @@ public class AvailableResultsListTests
         Assert.AreEqual(expectedResult, result?.Value);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(CalendarWeekRule.FirstDay, "3")]
     [DataRow(CalendarWeekRule.FirstFourDayWeek, "2")]
     [DataRow(CalendarWeekRule.FirstFullWeek, "2")]
@@ -466,7 +488,7 @@ public class AvailableResultsListTests
         Assert.AreEqual(expectedWeekOfYear, resultWeekOfYear?.Value);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(DayOfWeek.Monday, "2", "2", "5")]
     [DataRow(DayOfWeek.Tuesday, "3", "3", "4")]
     [DataRow(DayOfWeek.Wednesday, "3", "3", "3")]

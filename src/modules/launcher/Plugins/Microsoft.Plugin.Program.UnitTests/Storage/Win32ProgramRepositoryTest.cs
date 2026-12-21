@@ -3,6 +3,7 @@
 // See the LICENSE file in the project root for more information.
 
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Abstractions;
@@ -28,6 +29,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
         private List<IFileSystemWatcherWrapper> _fileSystemWatchers;
         private List<Mock<IFileSystemWatcherWrapper>> _fileSystemMocks;
         private static readonly string[] Path = new string[] { "URL=steam://rungameid/1258080", "IconFile=iconFile" };
+        private static readonly string[] ExpectedFilters = new string[] { "*.exe", "*.lnk", "*.appref-ms", "*.url" };
 
         [TestInitialize]
         public void SetFileSystemWatchers()
@@ -37,12 +39,24 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             for (int index = 0; index < _pathsToWatch.Length; index++)
             {
                 var mockFileWatcher = new Mock<IFileSystemWatcherWrapper>();
+                mockFileWatcher.SetupGet(watcher => watcher.Filters).Returns(new Collection<string>());
                 _fileSystemMocks.Add(mockFileWatcher);
                 _fileSystemWatchers.Add(mockFileWatcher.Object);
             }
         }
 
-        [DataTestMethod]
+        [TestMethod]
+        public void Win32ProgramRepositoryAddsExpectedFileSystemWatcherFilters()
+        {
+            _ = new Win32ProgramRepository(_fileSystemWatchers, _settings, _pathsToWatch);
+
+            foreach (var watcher in _fileSystemWatchers)
+            {
+                CollectionAssert.AreEqual(ExpectedFilters, watcher.Filters);
+            }
+        }
+
+        [TestMethod]
         [DataRow("Name", "ExecutableName", "FullPath", "description1", "description2")]
         public void Win32RepositoryMustNotStoreDuplicatesWhileAddingItemsWithSameHashCode(string name, string exename, string fullPath, string description1, string description2)
         {
@@ -77,7 +91,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.AreEqual(1, win32ProgramRepository.Count());
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("path.appref-ms")]
         public void Win32ProgramRepositoryMustCallOnAppCreatedForApprefAppsWhenCreatedEventIsRaised(string path)
         {
@@ -93,7 +107,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.AreEqual(Win32Program.ApplicationType.ApprefApplication, win32ProgramRepository.ElementAt(0).AppType);
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("directory", "path.appref-ms")]
         public void Win32ProgramRepositoryMustCallOnAppDeletedForApprefAppsWhenDeletedEventIsRaised(string directory, string path)
         {
@@ -112,7 +126,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.AreEqual(0, win32ProgramRepository.Count());
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("directory", "oldpath.appref-ms", "newpath.appref-ms")]
         public async Task Win32ProgramRepositoryMustCallOnAppRenamedForApprefAppsWhenRenamedEventIsRaised(string directory, string oldpath, string newpath)
         {
@@ -139,7 +153,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.IsFalse(win32ProgramRepository.Contains(olditem));
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("path.exe")]
         public void Win32ProgramRepositoryMustCallOnAppCreatedForExeAppsWhenCreatedEventIsRaised(string path)
         {
@@ -160,7 +174,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.AreEqual(Win32Program.ApplicationType.Win32Application, win32ProgramRepository.ElementAt(0).AppType);
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("directory", "path.exe")]
         public void Win32ProgramRepositoryMustCallOnAppDeletedForExeAppsWhenDeletedEventIsRaised(string directory, string path)
         {
@@ -184,7 +198,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.AreEqual(0, win32ProgramRepository.Count());
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("directory", "oldpath.appref-ms", "newpath.appref-ms")]
         public async Task Win32ProgramRepositoryMustCallOnAppRenamedForExeAppsWhenRenamedEventIsRaised(string directory, string oldpath, string newpath)
         {
@@ -216,7 +230,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.IsFalse(win32ProgramRepository.Contains(olditem));
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("path.url")]
         public void Win32ProgramRepositoryMustNotCreateUrlAppWhenCreatedEventIsRaised(string path)
         {
@@ -238,7 +252,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.AreEqual(0, win32ProgramRepository.Count());
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("path.exe")]
         [DataRow("path.lnk")]
         [DataRow("path.appref-ms")]
@@ -267,7 +281,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.AreEqual(0, win32ProgramRepository.Count());
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("directory", "path.url")]
         public void Win32ProgramRepositoryMustCallOnAppDeletedForUrlAppsWhenDeletedEventIsRaised(string directory, string path)
         {
@@ -291,7 +305,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.AreEqual(0, win32ProgramRepository.Count());
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("directory", "oldpath.url", "newpath.url")]
         public async Task Win32ProgramRepositoryMustCallOnAppRenamedForUrlAppsWhenRenamedEventIsRaised(string directory, string oldpath, string newpath)
         {
@@ -323,7 +337,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.IsFalse(win32ProgramRepository.Contains(olditem));
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("directory", "path.lnk")]
         public void Win32ProgramRepositoryMustCallOnAppDeletedForLnkAppsWhenDeletedEventIsRaised(string directory, string path)
         {
@@ -354,7 +368,7 @@ namespace Microsoft.Plugin.Program.UnitTests.Storage
             Assert.AreEqual(0, win32ProgramRepository.Count());
         }
 
-        [DataTestMethod]
+        [TestMethod]
         [DataRow("directory", "oldpath.lnk", "path.lnk")]
         public async Task Win32ProgramRepositoryMustCallOnAppRenamedForLnkAppsWhenRenamedEventIsRaised(string directory, string oldpath, string path)
         {

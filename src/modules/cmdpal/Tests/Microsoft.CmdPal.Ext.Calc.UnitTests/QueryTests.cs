@@ -34,7 +34,7 @@ public class QueryTests : CommandPaletteUnitTestBase
         CultureInfo.CurrentUICulture = originalUiCulture;
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("2+2", "4")]
     [DataRow("5*3", "15")]
     [DataRow("10/2", "5")]
@@ -101,10 +101,14 @@ public class QueryTests : CommandPaletteUnitTestBase
         Assert.AreEqual("Type an equation...", result.Title);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("sin(60)", "-0.30481", CalculateEngine.TrigMode.Radians)]
     [DataRow("sin(60)", "0.866025", CalculateEngine.TrigMode.Degrees)]
     [DataRow("sin(60)", "0.809016", CalculateEngine.TrigMode.Gradians)]
+    [DataRow("sec(60)", "2", CalculateEngine.TrigMode.Degrees)]
+    [DataRow("arccot(1)", "45", CalculateEngine.TrigMode.Degrees)]
+    [DataRow("arcsec(2)", "60", CalculateEngine.TrigMode.Degrees)]
+    [DataRow("cot(50)", "1", CalculateEngine.TrigMode.Gradians)]
     public void TrigModeSettingsTest(string input, string expected, CalculateEngine.TrigMode trigMode)
     {
         var settings = new Settings(trigUnit: trigMode, outputUseEnglishFormat: true);
@@ -119,7 +123,7 @@ public class QueryTests : CommandPaletteUnitTestBase
         Assert.IsTrue(result.Title.Contains(expected, System.StringComparison.Ordinal), $"Calc trigMode convert result isn't correct. Current result: {result.Title}");
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("sin(60)", "-0.30481", CalculateEngine.TrigMode.Radians, "de-DE")]
     [DataRow("sin(60)", "0.866025", CalculateEngine.TrigMode.Degrees, "de-DE")]
     [DataRow("sin(60)", "0.809016", CalculateEngine.TrigMode.Gradians, "de-DE")]
@@ -153,7 +157,7 @@ public class QueryTests : CommandPaletteUnitTestBase
         }
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("2^64", "18446744073709551616", "0x10000000000000000")]
     [DataRow("0-(2^64)", "-18446744073709551616", "-0x10000000000000000")]
     public void TopLevelPageQuery_ReturnsResult_WhenIntegerExceedsInt64Bounds(string input, string expectedTitle, string expectedHexContext)

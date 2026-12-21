@@ -13,12 +13,16 @@
 void OutputDebug(const TCHAR* format, ...);
 #include "CaptureFrameWait.h"
 #include "Utility.h"
+#include "ZoomItMessages.h"
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Media.h>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <shlwapi.h>   // For SHCreateStreamOnFileEx
 #include <mmsystem.h>   // For timeBeginPeriod/timeEndPeriod
+#include <codecapi.h>
 
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "winmm.lib")
@@ -40,12 +44,7 @@ extern REG_SETTING RegSettings[];
 extern HINSTANCE g_hInstance;
 extern HWND g_hWndMain;
 
-// Must match the definition in ZoomIt.h.
-#ifndef WM_USER_RECORDING_STARTED
-#define WM_USER_RECORDING_STARTED (WM_USER + 111)
-#endif
-
-HWND hDlgTrimDialog = nullptr;
+static std::atomic<HWND> hDlgTrimDialog{ nullptr };
 
 namespace winrt
 {
@@ -90,7 +89,7 @@ int32_t EnsureEven(int32_t value)
 
 //----------------------------------------------------------------------------
 //
-// Recording startup diagnostics — active in ALL builds.
+// Recording startup diagnostics — opt-in via the registry (see RecDiagEnabled).
 // Logs QPC-based wall-clock timestamps so we can measure exactly where time
 // is spent during the recording startup pipeline.
 //
@@ -137,8 +136,40 @@ static void RecDiagCloseFile()
     }
 }
 
+//
+// Diagnostics are opt-in via the registry so they never fire for normal users.
+// Enable by setting the DWORD value:
+//   HKCU\Software\Sysinternals\ZoomIt\EnableDebugTrace = 1
+// The value is read once and cached, so toggling it requires a ZoomIt restart.
+//
+static bool RecDiagEnabled()
+{
+    static int s_enabled = -1; // -1 = not yet read, 0 = disabled, 1 = enabled
+    if( s_enabled == -1 )
+    {
+        s_enabled = 0;
+        HKEY hKey;
+        if( RegOpenKeyExW( HKEY_CURRENT_USER, L"Software\\Sysinternals\\ZoomIt", 0, KEY_QUERY_VALUE, &hKey ) == ERROR_SUCCESS )
+        {
+            DWORD val = 0;
+            DWORD type = 0;
+            DWORD size = sizeof( val );
+            if( RegQueryValueExW( hKey, L"EnableDebugTrace", nullptr, &type, reinterpret_cast<LPBYTE>( &val ), &size ) == ERROR_SUCCESS &&
+                type == REG_DWORD && val != 0 )
+            {
+                s_enabled = 1;
+            }
+            RegCloseKey( hKey );
+        }
+    }
+    return s_enabled == 1;
+}
+
 static void RecDiag( const wchar_t* fmt, ... )
 {
+    if( !RecDiagEnabled() )
+        return;
+
     wchar_t buf[512];
     int offset = swprintf_s( buf, L"[RecDiag +%.1fms] ", RecDiagElapsedMs() );
     va_list va;
@@ -265,12 +296,12 @@ static bool LoadGifFrames(const std::wstring& gifPath, VideoRecordingSession::Tr
 
             // Fallback: try opening with FILE_SHARE_READ | FILE_SHARE_WRITE to handle locked files
             OutputDebugStringW(L"[GIF Trim] Trying CreateStreamOnFile fallback...\n");
-            HANDLE hFile = CreateFileW(gifPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (hFile != INVALID_HANDLE_VALUE)
+            wil::unique_hfile hFile{ CreateFileW(gifPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) };
+            if (hFile)
             {
                 winrt::com_ptr<IStream> fileStream;
                 // Create an IStream over the file handle using SHCreateStreamOnFileEx
-                CloseHandle(hFile);
+                hFile.reset();
                 hr = SHCreateStreamOnFileEx(gifPath.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, fileStream.put());
                 if (SUCCEEDED(hr) && fileStream)
                 {
@@ -530,6 +561,44 @@ static bool LoadGifFrames(const std::wstring& gifPath, VideoRecordingSession::Tr
         return false;
     }
 }
+
+static bool AppendGifFrames(const std::wstring& path, VideoRecordingSession::TrimDialogData& data)
+{
+    VideoRecordingSession::TrimDialogData appended;
+    auto cleanup = wil::scope_exit([&] { CleanupGifFrames(&appended); });
+    if (!LoadGifFrames(path, &appended))
+    {
+        return false;
+    }
+    data.gifFrames.reserve(data.gifFrames.size() + appended.gifFrames.size());
+    for (auto& frame : appended.gifFrames)
+    {
+        frame.start += data.videoDuration;
+        data.gifFrames.push_back(frame);
+        frame.hBitmap = nullptr;
+    }
+    data.videoDuration += appended.videoDuration;
+    return true;
+}
+
+static VideoRecordingSession::TrimEdits GetTrimEdits(VideoRecordingSession::TrimDialogData& data)
+{
+    std::lock_guard lock(data.previewBitmapMutex);
+    VideoRecordingSession::TrimEdits edits;
+    edits.composition = data.composition;
+    edits.videoDuration = data.videoDuration;
+    edits.trimStart = data.trimStart;
+    edits.trimEnd = data.trimEnd;
+    edits.currentPosition = data.currentPosition;
+    edits.clipBoundaries = data.clipBoundaries;
+    edits.deleteJoinMarkers = data.deleteJoinMarkers;
+    edits.hasDeletes = data.hasDeletes;
+    edits.appendedGifs = data.appendedGifs;
+    edits.undoStack = data.undoStack;
+    return edits;
+}
+
+static constexpr wchar_t kOriginalTrimSource[] = L"ZoomIt.OriginalTrimSource";
 
 namespace
 {
@@ -986,6 +1055,21 @@ VideoRecordingSession::VideoRecordingSession(
     RecDiag( L"Constructor: audio generator received (init %s)\n",
              m_audioInitAction ? L"pending" : L"none" );
 
+    // If the rest of construction throws, member destruction would run
+    // ~AudioSampleGenerator -> Stop(), which waits on m_asyncInitialized.  That
+    // event is only signalled by the still-pending InitializeAsync
+    // continuation, and on an STA that continuation is queued back to this very
+    // thread - so the wait would never be satisfied.  Hand the generator to the
+    // async disposer instead; the guard runs before any member destructor.
+    auto disposeAudioGenerator = wil::scope_exit( [this]
+    {
+        if( m_audioGenerator )
+        {
+            AudioSampleGenerator::DisposeAsync( std::move( m_audioGenerator ), m_audioInitAction );
+            m_audioInitAction = nullptr;
+        }
+    } );
+
     m_device = device;
     m_d3dDevice = GetDXGIInterfaceFromObject<ID3D11Device>(m_device);
     m_d3dDevice->GetImmediateContext(m_d3dContext.put());
@@ -1140,6 +1224,11 @@ VideoRecordingSession::VideoRecordingSession(
     video.Width(outputWidth);
     video.Height(outputHeight);
     video.Bitrate(static_cast<uint32_t>(outputWidth * outputHeight * frameRate * 2 * 0.07));
+    // The default CBR mode lets the encoder skip frames once full-screen changes (such as zoom
+    // animations over detailed content) overflow its rate buffer, leaving visible holes in playback.
+    // Unconstrained VBR still targets the average bitrate but encodes every submitted frame.
+    video.Properties().Insert(winrt::guid{ GUID{ STATIC_CODECAPI_AVEncCommonRateControlMode } },
+        winrt::Windows::Foundation::PropertyValue::CreateUInt32(eAVEncCommonRateControlMode_UnconstrainedVBR));
     video.FrameRate().Numerator(frameRate);
     video.FrameRate().Denominator(1);
     video.PixelAspectRatio().Numerator(1);
@@ -1192,6 +1281,8 @@ VideoRecordingSession::VideoRecordingSession(
         }
     }
     RecDiag( L"Constructor: exit\n" );
+
+    disposeAudioGenerator.release();
 }
 
 
@@ -1231,10 +1322,23 @@ winrt::IAsyncAction VideoRecordingSession::StartAsync()
             }
             RecDiag( L"StartAsync: audio initialized\n" );
 
+            const WPARAM unavailableAudio =
+                (m_audioGenerator->MicrophoneUnavailable() ? 1 : 0) |
+                (m_audioGenerator->SystemAudioUnavailable() ? 2 : 0);
+            if (unavailableAudio && !PostMessage(g_hWndMain, WM_USER_RECORDING_AUDIO_UNAVAILABLE, unavailableAudio, 0))
+            {
+                RecDiag(L"StartAsync: failed to notify user of unavailable audio (error %lu)\n", GetLastError());
+            }
+
+            if (!m_audioGenerator->HasAudio())
+            {
+                m_audioGenerator.reset();
+            }
+        }
+
+        if (m_audioGenerator) {
             // Set up the audio encoding profile now that the audio graph is
-            // fully initialized.  GetEncodingProperties() requires
-            // m_audioOutputNode to be valid, which is only guaranteed after
-            // InitializeAsync completes.
+            // fully initialized, or the loopback-only output format is known.
             auto audioProps = m_audioGenerator->GetEncodingProperties();
             m_encodingProfile.Audio(winrt::AudioEncodingProperties::CreateAac(
                 audioProps.SampleRate(), audioProps.ChannelCount(), 192000));
@@ -1302,6 +1406,18 @@ void VideoRecordingSession::Close()
     RecDiag( L"Close: totalVideoFrames=%d totalAudioSamples=%d\n",
              s_diagVideoCount, s_diagAudioCount );
 
+    // If audio initialization never completed, dispose of the generator
+    // asynchronously.  Stop() - called below from CloseInternal, or later from
+    // the member destructor - would otherwise block on m_asyncInitialized,
+    // which only the still-pending InitializeAsync continuation can signal.
+    // Nothing can be consuming samples in this state: StartAsync creates the
+    // MediaStreamSource only after that initialization has completed.
+    if( m_audioGenerator && m_audioInitAction )
+    {
+        AudioSampleGenerator::DisposeAsync( std::move( m_audioGenerator ), m_audioInitAction );
+        m_audioInitAction = nullptr;
+    }
+
     // Stop webcam capture before closing the main session.
     if( m_webcamCapture )
     {
@@ -1351,12 +1467,9 @@ void VideoRecordingSession::OnMediaStreamSourceStarting(
     winrt::MediaStreamSource const&,
     winrt::MediaStreamSourceStartingEventArgs const& args)
 {
-    // Close the stale frame captured in the constructor (~1-2 seconds
-    // ago) and grab a FRESH frame via TryGetNextFrame.  This gives us
-    // both current visual content and a current SystemRelativeTime,
-    // avoiding the frozen-first-frame artefact.  WGC delivers a new
-    // frame within one vblank (~16 ms) after the old frame is released
-    // back to the pool, so a 200 ms timeout is very generous.
+    // Encoding/audio setup can take seconds. Discard those startup frames
+    // before choosing the shared video/audio time origin.
+    m_frameWait->DiscardPendingFrames();
     RecDiag( L"OnStarting: calling TryGetNextFrame(200) for fresh frame...\n" );
     auto frame = m_frameWait->TryGetNextFrame( 200 );
 
@@ -1428,14 +1541,27 @@ void VideoRecordingSession::OnMediaStreamSourceSampleRequested(
         // so there is no timestamp gap at the start of the recording.
         auto cachedFrame = std::exchange( m_cachedStartingFrame, std::nullopt );
 
-        // When a webcam overlay is active, use a timeout so we keep
-        // producing video frames (with fresh webcam composites) even
-        // when the desktop is static.  Without this, TryGetNextFrame
-        // blocks forever on a static desktop and the webcam freezes.
-        const bool useTimeout = ( m_webcamCapture != nullptr ) && !cachedFrame;
-        const DWORD timeoutMs = useTimeout
-            ? static_cast<DWORD>( m_frameIntervalTicks / 10'000 )  // ticks → ms
-            : INFINITE;
+        // Decide how long to wait for a frame:
+        //  * The very first frame is bounded (c_firstFrameTimeoutMs) so a
+        //    display that never delivers frames to Windows.Graphics.Capture
+        //    (headless / GPU-less VMs, some remote sessions) is detected and
+        //    reported instead of hanging forever on an INFINITE wait.
+        //  * With a webcam overlay we time out each frame so a static desktop
+        //    still produces fresh webcam composites.
+        //  * Otherwise we block until the next desktop change.
+        constexpr DWORD c_firstFrameTimeoutMs = 3000;
+        const bool firstFrame = !m_hasVideoSample.load();
+        const bool webcamTimeout = ( m_webcamCapture != nullptr ) && !cachedFrame;
+
+        DWORD timeoutMs = INFINITE;
+        if( !cachedFrame )
+        {
+            if( firstFrame )
+                timeoutMs = c_firstFrameTimeoutMs;
+            else if( webcamTimeout )
+                timeoutMs = static_cast<DWORD>( m_frameIntervalTicks / 10'000 );  // ticks → ms
+        }
+        const bool useTimeout = !cachedFrame && ( timeoutMs != INFINITE );
 
         auto frame = cachedFrame
             ? cachedFrame
@@ -1445,11 +1571,20 @@ void VideoRecordingSession::OnMediaStreamSourceSampleRequested(
 
         // frame is nullopt either on timeout (static desktop) or end-of-capture.
         // On timeout with a cached desktop texture, produce a repeat frame.
-        const bool isRepeatFrame = !frame && useTimeout && m_cachedDesktopTex;
+        const bool isRepeatFrame = !frame && webcamTimeout && m_cachedDesktopTex;
 
         if( !frame && !isRepeatFrame )
         {
-            // True end-of-capture — no cached desktop to reuse.
+            // No frame available.  If we have never captured a single frame
+            // and the session was not closed by the user, the display is not
+            // delivering frames to Windows.Graphics.Capture (headless /
+            // GPU-less VM or some remote sessions).  Notify the UI so it can
+            // tell the user, instead of silently producing an empty file.
+            if( firstFrame && !m_closed.load() )
+            {
+                RecDiag( L"SampleReq VIDEO: first-frame timeout after %ums — capture delivered no frames; signaling capture-unavailable\n", c_firstFrameTimeoutMs );
+                PostMessage( g_hWndMain, WM_USER_RECORDING_NO_FRAMES, 0, 0 );
+            }
             request.Sample( nullptr );
             CloseInternal();
             return;
@@ -1490,13 +1625,17 @@ void VideoRecordingSession::OnMediaStreamSourceSampleRequested(
             else
             {
                 // New desktop frame — crop and copy to back buffer.
-                // If this is the cached starting frame, use the adjusted
-                // SRT (computed from QPC in OnStarting) instead of the
-                // stale SRT from the constructor.  The stale SRT is ~2-3s
-                // behind, creating a massive timestamp gap between frame
-                // #1 and #2 that causes the transcoder to starve video
-                // while filling the gap with audio.
-                if( cachedFrame.has_value() && m_adjustedStartSRT != 0 )
+                // The first emitted video sample must carry exactly the start SRT
+                // that OnStarting passed to SetActualStartPosition (and to the audio
+                // generator), so MediaStreamSource rebases the timeline to 0. In the
+                // normal path this is the cached starting frame. But when OnStarting's
+                // TryGetNextFrame timed out (QPC-fallback path) there is no cached
+                // frame, and the first real frame's SystemRelativeTime is slightly
+                // *earlier* than the fallback start SRT — emitting it verbatim yields a
+                // negative rebased timestamp that corrupts the MP4 timeline (its
+                // duration balloons to the absolute QPC value, breaking preview and
+                // trimming). Clamp the first sample to the start SRT in both paths.
+                if( !m_hasVideoSample.load() && m_adjustedStartSRT != 0 )
                     timeStamp = winrt::TimeSpan{ m_adjustedStartSRT };
                 else
                     timeStamp = frame->SystemRelativeTime;
@@ -1549,15 +1688,6 @@ void VideoRecordingSession::OnMediaStreamSourceSampleRequested(
                 m_hasQpcOrigin = true;
             }
             s_diagVideoCount++;
-            if( s_diagVideoCount <= 50 )
-            {
-                RecDiag( L"SampleReq VIDEO #%d: sysRelTime=%lld deltaFromStart=%.1fms repeat=%d cached=%d\n",
-                         s_diagVideoCount,
-                         timeStamp.count(),
-                         ( timeStamp.count() - s_diagStartTs ) / 10000.0,
-                         isRepeatFrame ? 1 : 0,
-                         ( s_diagVideoCount == 1 && cachedFrame.has_value() ) ? 1 : 0 );
-            }
 
 #if _DEBUG
             static int dbgFrameNum = 0;
@@ -1580,11 +1710,6 @@ void VideoRecordingSession::OnMediaStreamSourceSampleRequested(
             // Composite webcam overlay onto the back buffer.
             if( m_webcamCapture )
             {
-                if( s_diagVideoCount <= 3 )
-                {
-                    RecDiag( L"SampleReq VIDEO #%d: compositing LIVE webcam frame\n",
-                             s_diagVideoCount );
-                }
                 m_webcamCapture->CompositeOnto( backBuffer.get() );
             }
 
@@ -1606,6 +1731,8 @@ void VideoRecordingSession::OnMediaStreamSourceSampleRequested(
             winrt::check_hresult(m_previewSwapChain->Present1(0, 0, &presentParameters));
 
             auto sample = winrt::MediaStreamSample::CreateFromDirect3D11Surface(sampleSurface, timeStamp);
+            // Zero-duration samples can be discarded during frame-rate conversion.
+            sample.Duration(winrt::TimeSpan{ m_frameIntervalTicks });
             m_lastVideoTimestamp = timeStamp;
 
             if( !m_hasVideoSample.exchange( true ) )
@@ -1651,32 +1778,13 @@ void VideoRecordingSession::OnMediaStreamSourceSampleRequested(
                 s_audioReqCount = 0;
             s_audioReqCount++;
 
-            if( s_audioReqCount <= 5 )
-            {
-                RecDiag( L"SampleReq AUDIO req #%d: calling TryGetNextSample (started=%d)...\n",
-                         s_audioReqCount, m_audioGenerator ? 1 : 0 );
-            }
-
             LARGE_INTEGER tBefore, tAfter, tFreq;
             QueryPerformanceFrequency( &tFreq );
             QueryPerformanceCounter( &tBefore );
 
             if (auto sample = m_audioGenerator ? m_audioGenerator->TryGetNextSample() : std::optional<winrt::MediaStreamSample>{}; sample.has_value())
             {
-                QueryPerformanceCounter( &tAfter );
-                double waitMs = static_cast<double>( tAfter.QuadPart - tBefore.QuadPart ) * 1000.0 / tFreq.QuadPart;
-
                 s_diagAudioCount++;
-                if( s_diagAudioCount <= 50 )
-                {
-                    auto ts = sample.value().Timestamp().count();
-                    auto dur = sample.value().Duration().count();
-                    RecDiag( L"SampleReq AUDIO #%d (req %d): timestamp=%lld (%.1fms) duration=%lld (%.1fms) waitMs=%.1f\n",
-                             s_diagAudioCount, s_audioReqCount,
-                             ts, ts / 10000.0,
-                             dur, dur / 10000.0,
-                             waitMs );
-                }
                 request.Sample(sample.value());
             }
             else
@@ -1708,24 +1816,31 @@ void VideoRecordingSession::OnMediaStreamSourceSampleRequested(
 class CTrimFileDialogEvents : public IFileDialogEvents, public IFileDialogControlEvents
 {
 private:
-    long m_cRef;
-    HWND m_hParent;
+    long m_cRef{ 1 };
+    HWND m_hParent{ nullptr };
     std::wstring m_videoPath;
-    std::wstring* m_pTrimmedPath;
-    winrt::TimeSpan* m_pTrimStart;
-    winrt::TimeSpan* m_pTrimEnd;
-    bool* m_pShouldTrim;
-    bool m_bIconSet;
+    VideoRecordingSession::TrimEdits* m_edits{ nullptr };
+    bool m_bIconSet{ false };
+    RECT m_bounds{};
+
+    static HWND GetDialogWindow(IFileDialog* dialog)
+    {
+        wil::com_ptr<IOleWindow> window;
+        HWND hwnd = nullptr;
+        if (SUCCEEDED(dialog->QueryInterface(IID_PPV_ARGS(&window))))
+            window->GetWindow(&hwnd);
+        return hwnd;
+    }
 
 public:
+    CTrimFileDialogEvents() = default;
     CTrimFileDialogEvents(HWND hParent, const std::wstring& videoPath,
-                          std::wstring* pTrimmedPath, winrt::TimeSpan* pTrimStart,
-                          winrt::TimeSpan* pTrimEnd, bool* pShouldTrim)
-        : m_cRef(1), m_hParent(hParent), m_videoPath(videoPath),
-          m_pTrimmedPath(pTrimmedPath), m_pTrimStart(pTrimStart),
-          m_pTrimEnd(pTrimEnd), m_pShouldTrim(pShouldTrim), m_bIconSet(false)
+                          VideoRecordingSession::TrimEdits& edits)
+        : m_hParent(hParent), m_videoPath(videoPath), m_edits(&edits)
     {
     }
+
+    RECT Bounds() const { return m_bounds; }
 
     // IUnknown
     IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv)
@@ -1752,12 +1867,17 @@ public:
     }
 
     // IFileDialogEvents
-    IFACEMETHODIMP OnFileOk(IFileDialog*) { return S_OK; }
+    IFACEMETHODIMP OnFileOk(IFileDialog* dialog)
+    {
+        if (const HWND hwnd = GetDialogWindow(dialog))
+            GetWindowRect(hwnd, &m_bounds);
+        return S_OK;
+    }
 
     IFACEMETHODIMP OnFolderChange(IFileDialog* pfd)
     {
         // Set the ZoomIt icon on the save dialog (only once)
-        if (!m_bIconSet)
+        if (m_edits && !m_bIconSet)
         {
             m_bIconSet = true;
             wil::com_ptr<IOleWindow> pOleWnd;
@@ -1795,7 +1915,7 @@ public:
 
     IFACEMETHODIMP OnButtonClicked(IFileDialogCustomize* pfdc, DWORD dwIDCtl)
     {
-        if (dwIDCtl == 2000) // Trim button ID
+        if (m_edits && dwIDCtl == 2000) // Trim button ID
         {
             try
             {
@@ -1804,32 +1924,13 @@ public:
                 HWND hFileDlg = nullptr;
                 if (SUCCEEDED(pfdc->QueryInterface(IID_PPV_ARGS(&pfd))))
                 {
-                    wil::com_ptr<IOleWindow> pOleWnd;
-                    if (SUCCEEDED(pfd->QueryInterface(IID_PPV_ARGS(&pOleWnd))))
-                    {
-                        pOleWnd->GetWindow(&hFileDlg);
-                    }
+                    hFileDlg = GetDialogWindow(pfd.get());
                 }
 
                 // Use file dialog window as parent if found
                 HWND hParent = hFileDlg ? hFileDlg : m_hParent;
 
-                auto trimResult = VideoRecordingSession::ShowTrimDialog(hParent, m_videoPath, *m_pTrimStart, *m_pTrimEnd);
-                if (trimResult == IDOK)
-                {
-                    // Trim values are only written back when the user actually
-                    // changed the selection, so a non-zero trimEnd means a
-                    // real trim is requested.
-                    *m_pShouldTrim = (m_pTrimEnd->count() > 0);
-                }
-                else if( trimResult == IDCANCEL )
-                {
-                    // Cancel should reset to the default selection (fresh state) and
-                    // disable trimming for the eventual save.
-                    *m_pTrimStart = winrt::TimeSpan{ 0 };
-                    *m_pTrimEnd = winrt::TimeSpan{ 0 };
-                    *m_pShouldTrim = false;
-                }
+                VideoRecordingSession::ShowTrimDialog(hParent, m_videoPath, *m_edits);
             }
             catch (const std::exception& e)
             {
@@ -1854,16 +1955,10 @@ std::wstring VideoRecordingSession::ShowSaveDialogWithTrim(
     HWND hParent,
     const std::wstring& suggestedFileName,
     const std::wstring& originalVideoPath,
-    std::wstring& trimmedVideoPath)
+    TrimEdits& edits,
+    RECT& saveDialogBounds)
 {
-    trimmedVideoPath.clear();
-
     const bool isGif = IsGifPath(originalVideoPath);
-
-    std::wstring videoPathToSave = originalVideoPath;
-    winrt::TimeSpan trimStart{ 0 };
-    winrt::TimeSpan trimEnd{ 0 };
-    bool shouldTrim = false;
 
     // Create save dialog with custom Trim button
     auto saveDialog = wil::CoCreateInstance<::IFileSaveDialog>(CLSID_FileSaveDialog);
@@ -1904,57 +1999,20 @@ std::wstring VideoRecordingSession::ShowSaveDialogWithTrim(
     }
 
     // Set up event handler
-    CTrimFileDialogEvents* pEvents = new CTrimFileDialogEvents(hParent, originalVideoPath,
-        &trimmedVideoPath, &trimStart, &trimEnd, &shouldTrim);
+    wil::com_ptr<CTrimFileDialogEvents> pEvents;
+    pEvents.attach(new CTrimFileDialogEvents(hParent, originalVideoPath, edits));
     DWORD dwCookie;
-    saveDialog->Advise(pEvents, &dwCookie);
+    THROW_IF_FAILED(saveDialog->Advise(pEvents.get(), &dwCookie));
 
     HRESULT hr = saveDialog->Show(hParent);
 
+    saveDialogBounds = pEvents->Bounds();
     saveDialog->Unadvise(dwCookie);
-    pEvents->Release();
+    pEvents.reset();
 
     if (FAILED(hr))
     {
         return std::wstring(); // User cancelled save dialog
-    }
-
-    // If user clicked Trim button and confirmed, perform the trim
-    if (shouldTrim)
-    {
-        try
-        {
-            auto trimOp = isGif ? TrimGifAsync(originalVideoPath, trimStart, trimEnd)
-                                : TrimVideoAsync(originalVideoPath, trimStart, trimEnd);
-
-            // Pump messages while waiting for async operation
-            while (trimOp.Status() == winrt::AsyncStatus::Started)
-            {
-                MSG msg;
-                while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
-                {
-                    TranslateMessage(&msg);
-                    DispatchMessage(&msg);
-                }
-                Sleep(10);
-            }
-
-            auto trimmedPath = std::wstring(trimOp.GetResults());
-
-            if (trimmedPath.empty())
-            {
-                MessageBox(hParent, L"Failed to trim video", L"Error", MB_OK | MB_ICONERROR);
-                return std::wstring();
-            }
-
-            trimmedVideoPath = trimmedPath;
-            videoPathToSave = trimmedPath;
-        }
-        catch (...)
-        {
-            MessageBox(hParent, L"Failed to trim video", L"Error", MB_OK | MB_ICONERROR);
-            return std::wstring();
-        }
     }
 
     wil::com_ptr<::IShellItem> item;
@@ -1976,14 +2034,13 @@ std::wstring VideoRecordingSession::ShowSaveDialogWithTrim(
 INT_PTR VideoRecordingSession::ShowTrimDialog(
     HWND hParent,
     const std::wstring& videoPath,
-    winrt::TimeSpan& trimStart,
-    winrt::TimeSpan& trimEnd,
+    TrimEdits& edits,
     bool standaloneMode)
 {
     std::promise<INT_PTR> resultPromise;
     auto resultFuture = resultPromise.get_future();
 
-    std::thread staThread([hParent, videoPath, &trimStart, &trimEnd, standaloneMode, promise = std::move(resultPromise)]() mutable
+    std::thread staThread([hParent, &videoPath, &edits, standaloneMode, promise = std::move(resultPromise)]() mutable
     {
         bool coInitialized = false;
         try
@@ -2001,7 +2058,7 @@ INT_PTR VideoRecordingSession::ShowTrimDialog(
 
         try
         {
-            INT_PTR dlgResult = ShowTrimDialogInternal(hParent, videoPath, trimStart, trimEnd, standaloneMode);
+            INT_PTR dlgResult = ShowTrimDialogInternal(hParent, videoPath, edits, standaloneMode);
             promise.set_value(dlgResult);
         }
         catch (const winrt::hresult_error& e)
@@ -2026,58 +2083,101 @@ INT_PTR VideoRecordingSession::ShowTrimDialog(
     });
 
     bool quitReceived = false;
-    while (!quitReceived && resultFuture.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)
+    WPARAM quitCode = 0;
+    HWND closingWindow = nullptr;
+    while (resultFuture.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)
     {
         MSG msg;
         while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
         {
             if (msg.message == WM_QUIT)
             {
-                // WM_QUIT must be reposted so the main application loop can exit cleanly.
                 quitReceived = true;
+                quitCode = msg.wParam;
+                continue;
             }
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }
+
+        if (quitReceived)
+        {
+            if (const HWND editor = hDlgTrimDialog.load())
+            {
+                const HWND popup = GetWindow(editor, GW_ENABLEDPOPUP);
+                const HWND toClose = popup ? popup : editor;
+                if (toClose != closingWindow && PostMessage(toClose, WM_CLOSE, 0, 0))
+                    closingWindow = toClose;
+            }
+        }
     }
 
-    // Repost WM_QUIT after waiting for the dialog thread to finish, so the main loop can handle it.
-    if (quitReceived && hDlgTrimDialog != nullptr)
-    {
-        EndDialog(hDlgTrimDialog, IDCANCEL);
-        PostQuitMessage(0);
-    }
-
-    INT_PTR dialogResult = quitReceived ? IDCANCEL : resultFuture.get();
     if (staThread.joinable())
     {
         staThread.join();
     }
-    return dialogResult;
+    if (quitReceived)
+        PostQuitMessage(static_cast<int>(quitCode));
+    return quitReceived ? IDCANCEL : resultFuture.get();
+}
+
+static LRESULT CALLBACK TrimDialogMessageFilter(int code, WPARAM wParam, LPARAM lParam)
+{
+    const HWND dialog = hDlgTrimDialog.load();
+    if (code == MSGF_DIALOGBOX && dialog && IsWindowEnabled(dialog))
+    {
+        const auto* message = reinterpret_cast<const MSG*>(lParam);
+        if ((message->message == WM_KEYDOWN || message->message == WM_KEYUP) &&
+            message->wParam == VK_SPACE &&
+            GetAncestor(message->hwnd, GA_ROOT) == dialog &&
+            !(GetKeyState(VK_CONTROL) & 0x8000) &&
+            !(GetKeyState(VK_MENU) & 0x8000))
+        {
+            // Consume both halves so the focused button cannot also activate.
+            if (message->message == WM_KEYDOWN && !(message->lParam & (1LL << 30)))
+            {
+                SendMessage(dialog, WM_COMMAND, MAKEWPARAM(IDC_TRIM_PLAY_PAUSE, BN_CLICKED), 0);
+            }
+            return TRUE;
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
 INT_PTR VideoRecordingSession::ShowTrimDialogInternal(
     HWND hParent,
     const std::wstring& videoPath,
-    winrt::TimeSpan& trimStart,
-    winrt::TimeSpan& trimEnd,
+    TrimEdits& edits,
     bool standaloneMode)
 {
-    TrimDialogData data;
+    const auto lifetime = std::make_shared<TrimDialogData>();
+    auto& data = *lifetime;
     data.videoPath = videoPath;
-    // Initialize from the caller so reopening the trim dialog can preserve prior work.
-    data.trimStart = trimStart;
-    data.trimEnd = trimEnd;
+    data.trimStart = edits.trimStart;
+    data.trimEnd = edits.trimEnd;
     data.isGif = IsGifPath(videoPath);
     data.standaloneMode = standaloneMode;
+    data.clipBoundaries = edits.clipBoundaries;
+    data.deleteJoinMarkers = edits.deleteJoinMarkers;
+    data.hasDeletes = edits.hasDeletes;
+    data.appendedGifs = edits.appendedGifs;
+    data.undoStack = edits.undoStack;
 
     if (data.isGif)
     {
-        if (!LoadGifFrames(videoPath, &data))
+        if (!LoadGifFrames(videoPath, &data) ||
+            !std::all_of(data.appendedGifs.begin(), data.appendedGifs.end(),
+                         [&](const auto& path) { return AppendGifFrames(path, data); }))
         {
+            CleanupGifFrames(&data);
             MessageBox(hParent, L"Unable to load the GIF for trimming. The file may be locked or unreadable.", L"Error", MB_OK | MB_ICONERROR);
             return IDCANCEL;
         }
+    }
+    else if (edits.composition)
+    {
+        data.composition = edits.composition.Clone();
+        data.videoDuration = edits.videoDuration;
     }
     else
     {
@@ -2124,10 +2224,8 @@ INT_PTR VideoRecordingSession::ShowTrimDialogInternal(
         data.trimEnd = winrt::TimeSpan{ clampedEnd };
     }
 
-    // Track initial selection so we can enable OK only when trimming changes.
-    data.originalTrimStart = data.trimStart;
-    data.originalTrimEnd = data.trimEnd;
-    data.currentPosition = data.trimStart;
+    data.originalTrimEnd = data.videoDuration;
+    data.currentPosition = edits.currentPosition;
     data.playbackStartPosition = data.currentPosition;
     data.playbackStartPositionValid = true;
 
@@ -2150,40 +2248,24 @@ INT_PTR VideoRecordingSession::ShowTrimDialogInternal(
     // Must run on a background thread because WinRT async .get() cannot be called on STA (UI) thread
     if (!data.isGif)
     {
-        std::thread preloadThread([&data, &videoPath]()
+        std::thread preloadThread{ [&]()
         {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             try
             {
-                auto file = winrt::StorageFile::GetFileFromPathAsync(videoPath).get();
-                auto clip = winrt::MediaClip::CreateFromFileAsync(file).get();
-
-                data.composition = winrt::MediaComposition();
-                data.composition.Clips().Append(clip);
-
-                // Update to actual duration from clip
-                auto actualDuration = clip.OriginalDuration();
-                if (actualDuration.count() > 0)
+                if (!data.composition)
                 {
-                    // If trimEnd was at full length (whether estimated or passed in), snap it to the actual end.
-                    // This handles cases where the file-size estimate was longer or shorter than actual.
-                    const int64_t oldDurationTicks = data.videoDuration.count();
-                    const int64_t oldTrimEndTicks = data.trimEnd.count();
-                    const bool endWasFullLength = (oldTrimEndTicks <= 0) ||
-                        (oldDurationTicks > 0 && oldTrimEndTicks >= oldDurationTicks);
+                    auto file = winrt::StorageFile::GetFileFromPathAsync(videoPath).get();
+                    auto clip = winrt::MediaClip::CreateFromFileAsync(file).get();
+                    clip.UserData().Insert(kOriginalTrimSource, L"1");
+                    data.composition = winrt::MediaComposition();
+                    data.composition.Clips().Append(clip);
 
-                    data.videoDuration = actualDuration;
-
-                    const int64_t newTrimEndTicks = endWasFullLength ? actualDuration.count()
-                        : (std::min)(oldTrimEndTicks, actualDuration.count());
-                    data.trimEnd = winrt::TimeSpan{ newTrimEndTicks };
-
-                    const int64_t oldOrigEndTicks = data.originalTrimEnd.count();
-                    const bool origEndWasFullLength = (oldOrigEndTicks <= 0) ||
-                        (oldDurationTicks > 0 && oldOrigEndTicks >= oldDurationTicks);
-                    const int64_t newOrigEndTicks = origEndWasFullLength ? actualDuration.count()
-                        : (std::min)(oldOrigEndTicks, actualDuration.count());
-                    data.originalTrimEnd = winrt::TimeSpan{ newOrigEndTicks };
+                    data.videoDuration = clip.OriginalDuration();
+                    data.trimEnd = (std::min)(data.trimEnd, data.videoDuration);
+                    if (edits.trimEnd.count() <= 0)
+                        data.trimEnd = data.videoDuration;
+                    data.originalTrimEnd = data.videoDuration;
                 }
 
                 // Get first frame thumbnail
@@ -2251,9 +2333,12 @@ INT_PTR VideoRecordingSession::ShowTrimDialogInternal(
                 // If preloading fails, the dialog will show "Preview not available" briefly
                 // but will recover via the async UpdateVideoPreview path
             }
-        });
+        } };
         preloadThread.join();
     }
+
+    wil::unique_hhook keyboardHook(SetWindowsHookEx(
+        WH_MSGFILTER, TrimDialogMessageFilter, nullptr, GetCurrentThreadId()));
 
     auto result = DialogBoxParam(
         GetModuleHandle(nullptr),
@@ -2262,19 +2347,9 @@ INT_PTR VideoRecordingSession::ShowTrimDialogInternal(
         TrimDialogProc,
         reinterpret_cast<LPARAM>(&data));
 
-    if (result == IDOK)
+    if (result == IDOK && !standaloneMode)
     {
-        // Only write back trim values when the user actually changed the
-        // selection.  This lets the caller distinguish "confirmed without
-        // trimming" (preview-only) from a real trim operation.
-        const bool selectionChanged =
-            (data.trimStart.count() != data.originalTrimStart.count()) ||
-            (data.trimEnd.count() != data.originalTrimEnd.count());
-        if (selectionChanged)
-        {
-            trimStart = data.trimStart;
-            trimEnd = data.trimEnd;
-        }
+        edits = GetTrimEdits(data);
     }
 
     return result;
@@ -2425,9 +2500,11 @@ static void UpdateVideoPreview(HWND hDlg, VideoRecordingSession::TrimDialogData*
         return;
     }
 
-    std::thread([](HWND hDlg, VideoRecordingSession::TrimDialogData* pData, int64_t requestTicks)
+    std::thread([hDlg, lifetime = pData->shared_from_this(), requestTicks = requestTicks]() mutable
     {
+        auto* pData = lifetime.get();
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        auto uninit = wil::scope_exit([] { winrt::uninit_apartment(); });
 
         const int64_t requestTicksRaw = requestTicks;
         bool updatedBitmap = false;
@@ -2440,7 +2517,11 @@ static void UpdateVideoPreview(HWND hDlg, VideoRecordingSession::TrimDialogData*
             {
                 auto file = winrt::StorageFile::GetFileFromPathAsync(pData->videoPath).get();
                 auto clip = winrt::MediaClip::CreateFromFileAsync(file).get();
+                clip.UserData().Insert(kOriginalTrimSource, L"1");
 
+                std::lock_guard lock(pData->previewBitmapMutex);
+                if (pData->previewClosed.load())
+                    return;
                 pData->composition = winrt::MediaComposition();
                 pData->composition.Clips().Append(clip);
 
@@ -2469,11 +2550,6 @@ static void UpdateVideoPreview(HWND hDlg, VideoRecordingSession::TrimDialogData*
                         : (std::min)(oldOrigEndTicks, actualDuration.count());
                     pData->originalTrimEnd = winrt::TimeSpan{ newOrigEndTicks };
 
-                    // Clamp starts to the new end.
-                    if (pData->originalTrimStart.count() > pData->originalTrimEnd.count())
-                    {
-                        pData->originalTrimStart = pData->originalTrimEnd;
-                    }
                     if (pData->trimStart.count() > pData->trimEnd.count())
                     {
                         pData->trimStart = pData->trimEnd;
@@ -2544,6 +2620,11 @@ static void UpdateVideoPreview(HWND hDlg, VideoRecordingSession::TrimDialogData*
 
                                                 {
                                                     std::lock_guard<std::mutex> lock(pData->previewBitmapMutex);
+                                                    if (pData->previewClosed.load())
+                                                    {
+                                                        DeleteObject(hBitmap);
+                                                        return;
+                                                    }
                                                     if (pData->hPreviewBitmap && pData->previewBitmapOwned)
                                                     {
                                                         DeleteObject(pData->hPreviewBitmap);
@@ -2567,6 +2648,8 @@ static void UpdateVideoPreview(HWND hDlg, VideoRecordingSession::TrimDialogData*
         }
 
         pData->loadingPreview.store(false, std::memory_order_relaxed);
+        if (pData->previewClosed.load())
+            return;
 
         if (updatedBitmap)
         {
@@ -2583,7 +2666,7 @@ static void UpdateVideoPreview(HWND hDlg, VideoRecordingSession::TrimDialogData*
         {
             PostMessage(hDlg, WMU_DURATION_CHANGED, 0, 0);
         }
-    }, hDlg, pData, requestTicks).detach();
+    }).detach();
 }
 
 //----------------------------------------------------------------------------
@@ -2643,6 +2726,40 @@ static void DrawTimeline(HDC hdc, RECT rc, VideoRecordingSession::TrimDialogData
     HBRUSH hActive = CreateSolidBrush(RGB(90, 147, 250));
     FillRect(hdcMem, &rcActive, hActive);
     DeleteObject(hActive);
+
+    // Draw the pending "cut from the middle" delete region as a red overlay.
+    if (pData && pData->hasPendingDelete && pData->videoDuration.count() > 0)
+    {
+        int delStartX = std::clamp(TimelineTimeToClientX(pData, pData->pendingDeleteStart, width, dpi), trackLeft, trackRight);
+        int delEndX = std::clamp(TimelineTimeToClientX(pData, pData->pendingDeleteEnd, width, dpi), trackLeft, trackRight);
+        if (delEndX < delStartX)
+        {
+            std::swap(delStartX, delEndX);
+        }
+        RECT rcDelete{ delStartX, trackTop, delEndX, trackBottom };
+        HBRUSH hDelete = CreateSolidBrush(RGB(232, 17, 35)); // Windows red
+        FillRect(hdcMem, &rcDelete, hDelete);
+        DeleteObject(hDelete);
+    }
+
+    // Draw stitch markers where a deleted range was previously removed.
+    if (pData && !pData->deleteJoinMarkers.empty() && pData->videoDuration.count() > 0)
+    {
+        HPEN hStitchPen = CreatePen(PS_SOLID, (std::max)(1, ScaleForDpi(2, dpi)), RGB(232, 17, 35));
+        HPEN hOldStitchPen = static_cast<HPEN>(SelectObject(hdcMem, hStitchPen));
+        for (const auto& marker : pData->deleteJoinMarkers)
+        {
+            if (marker.count() <= 0 || marker.count() >= pData->videoDuration.count())
+            {
+                continue;
+            }
+            const int mx = std::clamp(TimelineTimeToClientX(pData, marker, width, dpi), trackLeft, trackRight);
+            MoveToEx(hdcMem, mx, trackTop, nullptr);
+            LineTo(hdcMem, mx, trackBottom);
+        }
+        SelectObject(hdcMem, hOldStitchPen);
+        DeleteObject(hStitchPen);
+    }
 
     HPEN hOutline = CreatePen(PS_SOLID, 1, darkMode ? RGB(80, 80, 85) : RGB(150, 150, 150));
     HPEN hOldPen = static_cast<HPEN>(SelectObject(hdcMem, hOutline));
@@ -2791,6 +2908,47 @@ static void DrawTimeline(HDC hdc, RECT rc, VideoRecordingSession::TrimDialogData
 
     drawGripper(startX);
     drawGripper(endX);
+
+    // Draw red grips for the pending delete region so it can be re-dragged.
+    if (pData && pData->hasPendingDelete && pData->videoDuration.count() > 0)
+    {
+        auto drawDeleteGrip = [&](int x)
+        {
+            RECT handleRect{
+                x - timelineHandleHalfWidth,
+                trackTop - (timelineHandleHeight - timelineTrackHeight) / 2,
+                x + timelineHandleHalfWidth,
+                trackTop - (timelineHandleHeight - timelineTrackHeight) / 2 + timelineHandleHeight
+            };
+            const int cornerRadius = (std::max)(ScaleForDpi(6, dpi), timelineHandleHalfWidth);
+            const int lineInset = ScaleForDpi(6, dpi);
+            const int lineWidth = (std::max)(1, ScaleForDpi(2, dpi));
+
+            HBRUSH hFill = CreateSolidBrush(RGB(232, 17, 35));
+            HPEN hNullPen = static_cast<HPEN>(SelectObject(hdcMem, GetStockObject(NULL_PEN)));
+            HBRUSH hOldBrush2 = static_cast<HBRUSH>(SelectObject(hdcMem, hFill));
+            RoundRect(hdcMem, handleRect.left, handleRect.top, handleRect.right, handleRect.bottom, cornerRadius, cornerRadius);
+            SelectObject(hdcMem, hOldBrush2);
+            SelectObject(hdcMem, hNullPen);
+            DeleteObject(hFill);
+
+            HPEN hLinePen = CreatePen(PS_SOLID, lineWidth, RGB(255, 255, 255));
+            HPEN hOldLinePen = static_cast<HPEN>(SelectObject(hdcMem, hLinePen));
+            MoveToEx(hdcMem, x, handleRect.top + lineInset, nullptr);
+            LineTo(hdcMem, x, handleRect.bottom - lineInset);
+            SelectObject(hdcMem, hOldLinePen);
+            DeleteObject(hLinePen);
+        };
+
+        int delStartX = std::clamp(TimelineTimeToClientX(pData, pData->pendingDeleteStart, width, dpi), trackLeft, trackRight);
+        int delEndX = std::clamp(TimelineTimeToClientX(pData, pData->pendingDeleteEnd, width, dpi), trackLeft, trackRight);
+        if (delEndX < delStartX)
+        {
+            std::swap(delStartX, delEndX);
+        }
+        drawDeleteGrip(delStartX);
+        drawDeleteGrip(delEndX);
+    }
 
     const int posX = std::clamp(TimelineTimeToClientX(pData, pData->currentPosition, width, dpi), trackLeft, trackRight);
     const int posLineWidth = ScaleForDpi(2, dpi);
@@ -3071,6 +3229,7 @@ static winrt::fire_and_forget StartPlaybackAsync(HWND hDlg, VideoRecordingSessio
         co_return;
     }
 
+    const auto lifetime = pData->shared_from_this();
     if (pData->trimEnd.count() <= pData->trimStart.count())
     {
         co_return;
@@ -3263,6 +3422,8 @@ static winrt::fire_and_forget StartPlaybackAsync(HWND hDlg, VideoRecordingSessio
         if (!pData->playbackFile)
         {
             auto file = co_await winrt::StorageFile::GetFileFromPathAsync(pData->videoPath);
+            if (pData->previewClosed.load())
+                co_return;
             pData->playbackFile = file;
         }
 
@@ -3295,7 +3456,7 @@ static winrt::fire_and_forget StartPlaybackAsync(HWND hDlg, VideoRecordingSessio
         // the MediaPlayer can play and seek across clip boundaries.
         // For a single-file session, use the faster file-based source.
         winrt::MediaSource mediaSource{ nullptr };
-        if (pData->composition && pData->composition.Clips().Size() > 1)
+        if (pData->composition && (pData->composition.Clips().Size() > 1 || pData->hasDeletes))
         {
             auto mss = pData->composition.GeneratePreviewMediaStreamSource(
                 static_cast<int>(pData->composition.Clips().GetAt(0).GetVideoEncodingProperties().Width()),
@@ -3306,16 +3467,18 @@ static winrt::fire_and_forget StartPlaybackAsync(HWND hDlg, VideoRecordingSessio
         {
             mediaSource = winrt::MediaSource::CreateFromStorageFile(pData->playbackFile);
         }
-        VideoRecordingSession::TrimDialogData* dataPtr = pData;
+        const auto weak = pData->weak_from_this();
 
-        pData->frameAvailableToken = pData->mediaPlayer.VideoFrameAvailable([hDlg, dataPtr](auto const& sender, auto const&)
+        pData->frameAvailableToken = pData->mediaPlayer.VideoFrameAvailable([hDlg, weak](auto const& sender, auto const&)
         {
             static int s_frameAvailCount = 0;
             static int s_frameDropped = 0;
             static int s_frameCopied = 0;
             s_frameAvailCount++;
 
-            if (!dataPtr)
+            auto lifetime = weak.lock();
+            auto* dataPtr = lifetime.get();
+            if (!dataPtr || dataPtr->previewClosed.load())
             {
                 return;
             }
@@ -3414,12 +3577,17 @@ static winrt::fire_and_forget StartPlaybackAsync(HWND hDlg, VideoRecordingSessio
 
                                     {
                                         std::lock_guard<std::mutex> lock(dataPtr->previewBitmapMutex);
-                                        if (dataPtr->hPreviewBitmap && dataPtr->previewBitmapOwned)
+                                        if (dataPtr->previewClosed.load())
                                         {
-                                            DeleteObject(dataPtr->hPreviewBitmap);
+                                            DeleteObject(hBitmap);
                                         }
-                                        dataPtr->hPreviewBitmap = hBitmap;
-                                        dataPtr->previewBitmapOwned = true;
+                                        else
+                                        {
+                                            if (dataPtr->hPreviewBitmap && dataPtr->previewBitmapOwned)
+                                                DeleteObject(dataPtr->hPreviewBitmap);
+                                            dataPtr->hPreviewBitmap = hBitmap;
+                                            dataPtr->previewBitmapOwned = true;
+                                        }
                                     }
 
                                     s_frameCopied++;
@@ -3452,12 +3620,14 @@ static winrt::fire_and_forget StartPlaybackAsync(HWND hDlg, VideoRecordingSessio
         });
 
         auto session = pData->mediaPlayer.PlaybackSession();
-        pData->positionChangedToken = session.PositionChanged([hDlg, dataPtr](auto const& sender, auto const&)
+        pData->positionChangedToken = session.PositionChanged([hDlg, weak](auto const& sender, auto const&)
         {
             static int s_posChangedCount = 0;
             s_posChangedCount++;
 
-            if (!dataPtr)
+            auto lifetime = weak.lock();
+            auto* dataPtr = lifetime.get();
+            if (!dataPtr || dataPtr->previewClosed.load())
             {
                 return;
             }
@@ -3533,9 +3703,10 @@ static winrt::fire_and_forget StartPlaybackAsync(HWND hDlg, VideoRecordingSessio
             }
         });
 
-        pData->stateChangedToken = session.PlaybackStateChanged([hDlg](auto const&, auto const&)
+        pData->stateChangedToken = session.PlaybackStateChanged([hDlg, weak](auto const&, auto const&)
         {
-            PostMessage(hDlg, WMU_PLAYBACK_POSITION, 0, 0);
+            if (auto data = weak.lock(); data && !data->previewClosed.load())
+                PostMessage(hDlg, WMU_PLAYBACK_POSITION, 0, 0);
         });
 
         // Capture the resume position now since currentPosition may change before MediaOpened fires
@@ -3544,9 +3715,11 @@ static winrt::fire_and_forget StartPlaybackAsync(HWND hDlg, VideoRecordingSessio
         OutputDebugStringW((L"[Trim] Setting up MediaOpened callback with resumePos=" +
             std::to_wstring(resumePositionTicks) + L"\n").c_str());
 #endif
-        pData->mediaPlayer.MediaOpened([dataPtr, hDlg, resumePositionTicks, startSerial](auto const& sender, auto const&)
+        pData->mediaPlayer.MediaOpened([weak, hDlg, resumePositionTicks, startSerial](auto const& sender, auto const&)
         {
-            if (!dataPtr)
+            auto lifetime = weak.lock();
+            auto* dataPtr = lifetime.get();
+            if (!dataPtr || dataPtr->previewClosed.load())
             {
                 return;
             }
@@ -3643,6 +3816,200 @@ static winrt::fire_and_forget StartPlaybackAsync(HWND hDlg, VideoRecordingSessio
     RefreshPlaybackButtons(hDlg);
 }
 
+// Enable or disable the Delete Region button based on the current selection.
+static void UpdateDeleteButtonState(HWND hDlg, VideoRecordingSession::TrimDialogData* pData)
+{
+    HWND hDelete = GetDlgItem(hDlg, IDC_TRIM_DELETE);
+    if (!hDelete)
+    {
+        return;
+    }
+    bool enable = false;
+    if (pData && pData->hasPendingDelete && !pData->isGif)
+    {
+        const int64_t span = pData->pendingDeleteEnd.count() - pData->pendingDeleteStart.count();
+        enable = span >= 500000LL; // >= 0.05s
+    }
+    EnableWindow(hDelete, enable ? TRUE : FALSE);
+}
+
+// Rebuilds pData->composition so the interior range [deleteStart, deleteEnd]
+// (in composition time) is removed and the surrounding footage is stitched
+// together. Mirrors the macOS ZoomIt "Delete Region" edit.
+static void CommitDeleteRange(HWND hDlg, VideoRecordingSession::TrimDialogData* pData,
+    winrt::TimeSpan deleteStart, winrt::TimeSpan deleteEnd)
+{
+    using winrt::TimeSpan;
+    if (!pData || pData->isGif || !pData->composition)
+    {
+        return;
+    }
+
+    int64_t delStart = std::clamp<int64_t>(deleteStart.count(), 0, pData->videoDuration.count());
+    int64_t delEnd = std::clamp<int64_t>(deleteEnd.count(), 0, pData->videoDuration.count());
+    if (delEnd < delStart)
+    {
+        std::swap(delStart, delEnd);
+    }
+    const int64_t delDuration = delEnd - delStart;
+    constexpr int64_t kMinTicks = 500000LL; // 0.05s
+    if (delDuration < kMinTicks || (pData->videoDuration.count() - delDuration) < kMinTicks)
+    {
+        return;
+    }
+
+    // Snapshot for undo (clone so later edits don't mutate the saved state).
+    VideoRecordingSession::TrimDialogData::EditorUndoSnapshot snap;
+    snap.composition = pData->composition.Clone();
+    snap.videoDuration = pData->videoDuration;
+    snap.trimStart = pData->trimStart;
+    snap.trimEnd = pData->trimEnd;
+    snap.currentPosition = pData->currentPosition;
+    snap.clipBoundaries = pData->clipBoundaries;
+    snap.deleteJoinMarkers = pData->deleteJoinMarkers;
+    snap.hasDeletes = pData->hasDeletes;
+    pData->undoStack.push_back(std::move(snap));
+
+    // Build a new composition of the clips remaining after excising the range.
+    winrt::MediaComposition newComposition;
+    auto clips = pData->composition.Clips();
+    int64_t cursor = 0;
+    for (uint32_t i = 0; i < clips.Size(); ++i)
+    {
+        auto clip = clips.GetAt(i);
+        const int64_t effDur = clip.OriginalDuration().count()
+            - clip.TrimTimeFromStart().count()
+            - clip.TrimTimeFromEnd().count();
+        const int64_t effStart = cursor;
+        const int64_t effEnd = cursor + effDur;
+
+        // Left kept piece: [effStart, min(effEnd, delStart)]
+        const int64_t leftEnd = (std::min)(effEnd, delStart);
+        if (leftEnd > effStart)
+        {
+            auto leftPiece = clip.Clone();
+            const int64_t extraEndTrim = effEnd - leftEnd;
+            leftPiece.TrimTimeFromEnd(TimeSpan{ clip.TrimTimeFromEnd().count() + extraEndTrim });
+            newComposition.Clips().Append(leftPiece);
+        }
+
+        // Right kept piece: [max(effStart, delEnd), effEnd]
+        const int64_t rightStart = (std::max)(effStart, delEnd);
+        if (rightStart < effEnd)
+        {
+            auto rightPiece = clip.Clone();
+            const int64_t extraStartTrim = rightStart - effStart;
+            rightPiece.TrimTimeFromStart(TimeSpan{ clip.TrimTimeFromStart().count() + extraStartTrim });
+            newComposition.Clips().Append(rightPiece);
+        }
+
+        cursor = effEnd;
+    }
+
+    if (newComposition.Clips().Size() == 0)
+    {
+        pData->undoStack.pop_back();
+        return;
+    }
+
+    pData->composition = newComposition;
+    pData->hasDeletes = true;
+
+    // Remap a composition time through the deletion (times after the cut shift left).
+    auto mapTime = [&](int64_t t) -> int64_t
+    {
+        if (t <= delStart) return t;
+        if (t >= delEnd) return t - delDuration;
+        return delStart;
+    };
+
+    // Remap existing clip-boundary markers, dropping any inside the removed range.
+    std::vector<VideoRecordingSession::TrimDialogData::ClipBoundary> remappedBoundaries;
+    for (auto& b : pData->clipBoundaries)
+    {
+        if (b.time.count() > delStart && b.time.count() < delEnd)
+        {
+            continue;
+        }
+        VideoRecordingSession::TrimDialogData::ClipBoundary nb = b;
+        nb.time = TimeSpan{ mapTime(b.time.count()) };
+        remappedBoundaries.push_back(nb);
+    }
+    pData->clipBoundaries = std::move(remappedBoundaries);
+
+    // Remap prior stitch markers and add a new one at the cut point.
+    std::vector<TimeSpan> remappedStitches;
+    for (auto& m : pData->deleteJoinMarkers)
+    {
+        remappedStitches.push_back(TimeSpan{ mapTime(m.count()) });
+    }
+    remappedStitches.push_back(TimeSpan{ delStart });
+    pData->deleteJoinMarkers = std::move(remappedStitches);
+
+    // Update duration and remap trim/playhead into the new timeline.
+    pData->videoDuration = pData->composition.Duration();
+    int64_t newTrimStart = mapTime(pData->trimStart.count());
+    int64_t newTrimEnd = mapTime(pData->trimEnd.count());
+    if (newTrimEnd <= newTrimStart)
+    {
+        newTrimEnd = std::min<int64_t>(newTrimStart + kMinTicks, pData->videoDuration.count());
+    }
+    pData->trimStart = TimeSpan{ std::clamp<int64_t>(newTrimStart, 0, pData->videoDuration.count()) };
+    pData->trimEnd = TimeSpan{ std::clamp<int64_t>(newTrimEnd, 0, pData->videoDuration.count()) };
+    pData->originalTrimEnd = pData->videoDuration;
+    pData->currentPosition = TimeSpan{ std::clamp<int64_t>(delStart, pData->trimStart.count(), pData->trimEnd.count()) };
+
+    pData->hasPendingDelete = false;
+
+    // Force the MediaPlayer/preview to rebuild from the new composition.
+    CleanupMediaPlayer(pData);
+    pData->playbackFile = nullptr;
+
+    UpdateDurationDisplay(hDlg, pData);
+    UpdatePositionUI(hDlg, pData);
+    UpdateVideoPreview(hDlg, pData);
+    InvalidateRect(GetDlgItem(hDlg, IDC_TRIM_TIMELINE), nullptr, FALSE);
+    UpdateDeleteButtonState(hDlg, pData);
+
+    // Return keyboard focus to the timeline so Ctrl+Z (undo) is routed to its
+    // subclass handler. When the delete is committed via the Delete Region
+    // button, focus would otherwise stay on the button and Ctrl+Z would never
+    // reach the undo handler.
+    SetFocus(GetDlgItem(hDlg, IDC_TRIM_TIMELINE));
+}
+
+// Reverts the most recent committed delete edit.
+static void UndoLastDelete(HWND hDlg, VideoRecordingSession::TrimDialogData* pData)
+{
+    if (!pData || pData->undoStack.empty())
+    {
+        return;
+    }
+    auto snap = std::move(pData->undoStack.back());
+    pData->undoStack.pop_back();
+
+    pData->composition = snap.composition.Clone();
+    pData->videoDuration = snap.videoDuration;
+    pData->trimStart = snap.trimStart;
+    pData->trimEnd = snap.trimEnd;
+    pData->originalTrimEnd = snap.videoDuration;
+    pData->currentPosition = winrt::TimeSpan{ std::clamp<int64_t>(
+        snap.currentPosition.count(), 0, snap.videoDuration.count()) };
+    pData->clipBoundaries = snap.clipBoundaries;
+    pData->deleteJoinMarkers = snap.deleteJoinMarkers;
+    pData->hasDeletes = snap.hasDeletes;
+    pData->hasPendingDelete = false;
+
+    CleanupMediaPlayer(pData);
+    pData->playbackFile = nullptr;
+
+    UpdateDurationDisplay(hDlg, pData);
+    UpdatePositionUI(hDlg, pData);
+    UpdateVideoPreview(hDlg, pData);
+    InvalidateRect(GetDlgItem(hDlg, IDC_TRIM_TIMELINE), nullptr, FALSE);
+    UpdateDeleteButtonState(hDlg, pData);
+}
+
 static LRESULT CALLBACK TimelineSubclassProc(
     HWND hWnd,
     UINT message,
@@ -3703,6 +4070,9 @@ static LRESULT CALLBACK TimelineSubclassProc(
         // Pause without recapturing position; we might be parked on a handle
         StopPlayback(pData->hDialog, pData, false);
 
+        // Take keyboard focus so Delete / Ctrl+Z reach this control.
+        SetFocus(hWnd);
+
         RECT rcClient{};
         GetClientRect(hWnd, &rcClient);
         const int width = rcClient.right - rcClient.left;
@@ -3735,11 +4105,6 @@ static LRESULT CALLBACK TimelineSubclassProc(
         const int knobBottom = trackBottom + ScaleForDpi(28, dpi);
         const bool inKnobBand = (y >= knobTop && y <= knobBottom);
 
-        // Playhead stem is also hittable (trackTop - 12 to trackBottom + posLineBelow)
-        const int stemTop = trackTop - ScaleForDpi(12, dpi);
-        const int stemBottom = trackBottom + ScaleForDpi(22, dpi);
-        const bool inStemBand = (y >= stemTop && y <= stemBottom);
-
         const int startX = TimelineTimeToClientX(pData, pData->trimStart, width, dpi);
         const int posX = TimelineTimeToClientX(pData, pData->currentPosition, width, dpi);
         const int endX = TimelineTimeToClientX(pData, pData->trimEnd, width, dpi);
@@ -3755,17 +4120,39 @@ static LRESULT CALLBACK TimelineSubclassProc(
 
         // Hit-test with vertical position awareness:
         // - Grippers are only hittable in the gripper band (around the track)
-        // - Playhead is hittable in the knob band (below track) or stem band
+        // - Other clicks seek the playhead
         // - When clicking in the knob area (below track), playhead always wins
         // - When in the gripper band, grippers take priority for horizontal overlaps
 
         const bool startHit = inGripperBand && distToStart <= timelineHandleHitRadius;
         const bool endHit = inGripperBand && distToEnd <= timelineHandleHitRadius;
         const bool posHitKnob = inKnobBand && distToPos <= timelineHandleHitRadius;
-        const bool posHitStem = inStemBand && distToPos <= ScaleForDpi(4, dpi); // tighter radius for stem
+
+        // Red delete-region grips take priority when a pending selection exists.
+        if (pData->hasPendingDelete && !pData->isGif && inGripperBand)
+        {
+            const int delStartX = TimelineTimeToClientX(pData, pData->pendingDeleteStart, width, dpi);
+            const int delEndX = TimelineTimeToClientX(pData, pData->pendingDeleteEnd, width, dpi);
+            const int distDelStart = abs(clampedX - delStartX);
+            const int distDelEnd = abs(clampedX - delEndX);
+            if (distDelStart <= timelineHandleHitRadius && distDelStart <= distDelEnd)
+            {
+                pData->dragMode = VideoRecordingSession::TrimDialogData::DeleteStart;
+                pData->pendingDeleteAnchor = pData->pendingDeleteEnd;
+            }
+            else if (distDelEnd <= timelineHandleHitRadius)
+            {
+                pData->dragMode = VideoRecordingSession::TrimDialogData::DeleteEnd;
+                pData->pendingDeleteAnchor = pData->pendingDeleteStart;
+            }
+        }
 
         // Prioritize playhead when clicking in the knob area (lollipop head below the track)
-        if (posHitKnob)
+        if (pData->dragMode != VideoRecordingSession::TrimDialogData::None)
+        {
+            // Already assigned to a delete grip above.
+        }
+        else if (posHitKnob)
         {
             pData->dragMode = VideoRecordingSession::TrimDialogData::Position;
         }
@@ -3777,7 +4164,7 @@ static LRESULT CALLBACK TimelineSubclassProc(
         {
             pData->dragMode = VideoRecordingSession::TrimDialogData::TrimEnd;
         }
-        else if (posHitStem)
+        else
         {
             pData->dragMode = VideoRecordingSession::TrimDialogData::Position;
         }
@@ -3798,7 +4185,16 @@ static LRESULT CALLBACK TimelineSubclassProc(
                 // Show resize cursor during grip drag
                 SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
             }
+            else if (pData->dragMode == VideoRecordingSession::TrimDialogData::DeleteStart ||
+                     pData->dragMode == VideoRecordingSession::TrimDialogData::DeleteEnd)
+            {
+                SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+            }
             SetCapture(hWnd);
+            if (pData->dragMode == VideoRecordingSession::TrimDialogData::Position)
+            {
+                SendMessage(hWnd, WM_MOUSEMOVE, MK_LBUTTON, lParam);
+            }
             return 0;
         }
         break;
@@ -3822,6 +4218,87 @@ static LRESULT CALLBACK TimelineSubclassProc(
             {
                 UpdateVideoPreview(pData->hDialog, pData, false);
             }
+            return 0;
+        }
+        break;
+    }
+
+    case WM_RBUTTONDOWN:
+    {
+        // Right-drag selects an interior region to delete ("cut from the middle").
+        if (pData->isGif)
+        {
+            break;
+        }
+        StopPlayback(pData->hDialog, pData, false);
+        SetFocus(hWnd);
+
+        RECT rcClient{};
+        GetClientRect(hWnd, &rcClient);
+        const int width = rcClient.right - rcClient.left;
+        if (width <= 0)
+        {
+            break;
+        }
+        const UINT dpi = GetDpiForWindowHelper(hWnd);
+        const int x = std::clamp(GET_X_LPARAM(lParam), 0, width);
+        const auto t = TimelinePixelToTime(pData, x, width, dpi);
+
+        pData->pendingDeleteAnchor = t;
+        pData->pendingDeleteStart = t;
+        pData->pendingDeleteEnd = t;
+        pData->hasPendingDelete = true;
+        pData->dragMode = VideoRecordingSession::TrimDialogData::DeleteEnd;
+        pData->isDragging = true;
+        pData->previewOverrideActive = false;
+        pData->restorePreviewOnRelease = false;
+        SetCapture(hWnd);
+        SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+        InvalidateRect(hWnd, nullptr, FALSE);
+        UpdateDeleteButtonState(pData->hDialog, pData);
+        return 0;
+    }
+
+    case WM_RBUTTONUP:
+    {
+        if (pData->isDragging &&
+            (pData->dragMode == VideoRecordingSession::TrimDialogData::DeleteStart ||
+             pData->dragMode == VideoRecordingSession::TrimDialogData::DeleteEnd))
+        {
+            pData->isDragging = false;
+            ReleaseCapture();
+            SetCursor(LoadCursor(nullptr, IDC_ARROW));
+            pData->dragMode = VideoRecordingSession::TrimDialogData::None;
+            // Discard a negligible (essentially zero-length) selection.
+            const int64_t span = pData->pendingDeleteEnd.count() - pData->pendingDeleteStart.count();
+            if (span < 500000LL)
+            {
+                pData->hasPendingDelete = false;
+            }
+            InvalidateRect(hWnd, nullptr, FALSE);
+            UpdateDeleteButtonState(pData->hDialog, pData);
+            return 0;
+        }
+        break;
+    }
+
+    case WM_KEYDOWN:
+    {
+        if (wParam == VK_DELETE && pData->hasPendingDelete && !pData->isGif)
+        {
+            CommitDeleteRange(pData->hDialog, pData, pData->pendingDeleteStart, pData->pendingDeleteEnd);
+            return 0;
+        }
+        if (wParam == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000) && !pData->isGif)
+        {
+            UndoLastDelete(pData->hDialog, pData);
+            return 0;
+        }
+        if (wParam == VK_ESCAPE && pData->hasPendingDelete)
+        {
+            pData->hasPendingDelete = false;
+            InvalidateRect(hWnd, nullptr, FALSE);
+            UpdateDeleteButtonState(pData->hDialog, pData);
             return 0;
         }
         break;
@@ -3998,6 +4475,23 @@ static LRESULT CALLBACK TimelineSubclassProc(
                 requestPreviewUpdate = true;
             }
             break;
+
+        case VideoRecordingSession::TrimDialogData::DeleteStart:
+        case VideoRecordingSession::TrimDialogData::DeleteEnd:
+        {
+            // Both grip drags and right-drag creation use a fixed anchor; the
+            // selection spans [min(anchor, cursor), max(anchor, cursor)].
+            const int64_t anchor = pData->pendingDeleteAnchor.count();
+            const int64_t n = std::clamp<int64_t>(newTime.count(), 0LL, pData->videoDuration.count());
+            pData->pendingDeleteStart = winrt::TimeSpan{ (std::min)(anchor, n) };
+            pData->pendingDeleteEnd = winrt::TimeSpan{ (std::max)(anchor, n) };
+            pData->hasPendingDelete = true;
+            SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+            InvalidateRect(hWnd, nullptr, FALSE);
+            UpdateWindow(hWnd);
+            UpdateDeleteButtonState(pData->hDialog, pData);
+            break;
+        }
 
         default:
             break;
@@ -4665,8 +5159,8 @@ static winrt::MediaClip RenderFadeTransitionClip(
 //----------------------------------------------------------------------------
 INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    static TrimDialogData* pData = nullptr;
-    static UINT currentDpi = DPI_BASELINE;
+    static thread_local TrimDialogData* pData = nullptr;
+    static thread_local UINT currentDpi = DPI_BASELINE;
 
     switch (message)
     {
@@ -4765,6 +5259,17 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
             if (hVolume)
             {
                 ShowWindow(hVolume, SW_HIDE);
+            }
+        }
+
+        // The Delete Region button starts disabled; it enables once the user
+        // selects an interior region to cut. Interior delete is unavailable for GIFs.
+        if (HWND hDeleteBtn = GetDlgItem(hDlg, IDC_TRIM_DELETE))
+        {
+            EnableWindow(hDeleteBtn, FALSE);
+            if (pData->isGif)
+            {
+                ShowWindow(hDeleteBtn, SW_HIDE);
             }
         }
 
@@ -5153,6 +5658,19 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
                 SWP_NOZORDER | SWP_NOACTIVATE);
         }
 
+        // Position Delete Region button (left-aligned, to the right of Append)
+        HWND hDelete = GetDlgItem(hDlg, IDC_TRIM_DELETE);
+        if (hDelete)
+        {
+            int appendWidth, deleteWidth, deleteSpacing;
+            DluToPixels(55, 0, &appendWidth, nullptr);
+            DluToPixels(70, 0, &deleteWidth, nullptr);
+            DluToPixels(4, 0, &deleteSpacing, nullptr);
+            const int deleteX = marginLeft + appendWidth + deleteSpacing;
+            SetWindowPos(hDelete, nullptr, deleteX, okCancelY, deleteWidth, okCancelHeight,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
         // Re-enable redraw and repaint the entire dialog
         SendMessage(hDlg, WM_SETREDRAW, TRUE, 0);
         // Use RDW_ERASE for the dialog, but invalidate timeline separately without erase to prevent flicker
@@ -5504,6 +6022,7 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
         pData = reinterpret_cast<TrimDialogData*>(GetWindowLongPtr(hDlg, DWLP_USER));
         if (pData)
         {
+            pData->previewClosed.store(true);
             StopPlayback(hDlg, pData);
 
             // Ensure MediaPlayer and event handlers are fully released
@@ -5535,10 +6054,10 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
                 RemoveWindowSubclass(hVolumeIcon, VolumeIconSubclassProc, 7);
             }
         }
-        if (pData && pData->hPreviewBitmap)
+        if (pData)
         {
             std::lock_guard<std::mutex> lock(pData->previewBitmapMutex);
-            if (pData->previewBitmapOwned)
+            if (pData->hPreviewBitmap && pData->previewBitmapOwned)
             {
                 DeleteObject(pData->hPreviewBitmap);
             }
@@ -5567,6 +6086,14 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
         ReleaseHighResTimer();
         break;
     }
+
+    case WM_CLOSE:
+        pData = reinterpret_cast<TrimDialogData*>(GetWindowLongPtr(hDlg, DWLP_USER));
+        if (pData && pData->standaloneSaveActive)
+        {
+            return TRUE;
+        }
+        break;
 
     // Multimedia timer tick - handles MP4 and GIF playback with high precision
     case WMU_MM_TIMER_TICK:
@@ -5741,8 +6268,6 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
     }
 
     case WM_TIMER:
-        // WM_TIMER is no longer used for playback; both MP4 and GIF use multimedia timer (WMU_MM_TIMER_TICK)
-        // This handler is kept for any other timers that might be added in the future
         if (wParam == kPlaybackTimerId)
         {
             // Legacy timer - should not fire anymore, but clean up if it does
@@ -5852,6 +6377,22 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
             {
                 pData = reinterpret_cast<TrimDialogData*>(GetWindowLongPtr(hDlg, DWLP_USER));
                 HandlePlaybackCommand(static_cast<int>(LOWORD(wParam)), pData);
+                return TRUE;
+            }
+            break;
+        }
+
+        case IDC_TRIM_DELETE:
+        {
+            if (HIWORD(wParam) == BN_CLICKED)
+            {
+                pData = reinterpret_cast<TrimDialogData*>(GetWindowLongPtr(hDlg, DWLP_USER));
+                if (!pData)
+                    return TRUE;
+                if (pData->hasPendingDelete && !pData->isGif)
+                {
+                    CommitDeleteRange(hDlg, pData, pData->pendingDeleteStart, pData->pendingDeleteEnd);
+                }
                 return TRUE;
             }
             break;
@@ -6073,10 +6614,7 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
                         // Save current frame count for boundary tracking
                         auto boundaryTime = pData->videoDuration;
 
-                        // Create a temporary data struct to load the new GIF frames
-                        TrimDialogData tempData;
-                        tempData.isGif = true;
-                        if (LoadGifFrames(appendPath, &tempData))
+                        if (AppendGifFrames(appendPath, *pData))
                         {
                             // Record clip boundary
                             TrimDialogData::ClipBoundary boundary;
@@ -6084,21 +6622,7 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
                             boundary.transition = transition;
                             pData->clipBoundaries.push_back(boundary);
 
-                            // Offset new frames' start times and append them
-                            for (auto& frame : tempData.gifFrames)
-                            {
-                                frame.start = winrt::TimeSpan{ frame.start.count() + boundaryTime.count() };
-                                pData->gifFrames.push_back(std::move(frame));
-                            }
-                            // Don't let tempData clean up the bitmaps we moved
-                            tempData.gifFrames.clear();
-
-                            // Update total duration
-                            if (!pData->gifFrames.empty())
-                            {
-                                auto& lastFrame = pData->gifFrames.back();
-                                pData->videoDuration = winrt::TimeSpan{ lastFrame.start.count() + lastFrame.duration.count() };
-                            }
+                            pData->appendedGifs.push_back(appendPath);
                             pData->trimEnd = pData->videoDuration;
                             pData->originalTrimEnd = pData->videoDuration;
 
@@ -6125,131 +6649,95 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
 
         case IDOK:
             pData = reinterpret_cast<TrimDialogData*>(GetWindowLongPtr(hDlg, DWLP_USER));
+            if (!pData || pData->standaloneSaveActive)
+            {
+                return TRUE;
+            }
             StopPlayback(hDlg, pData);
 
             if (pData->standaloneMode)
             {
-                // In standalone mode, "Save As" shows a save dialog and performs the trim
-                auto saveDialog = wil::CoCreateInstance<::IFileSaveDialog>(CLSID_FileSaveDialog);
-
-                FILEOPENDIALOGOPTIONS options;
-                if (SUCCEEDED(saveDialog->GetOptions(&options)))
-                    saveDialog->SetOptions(options | FOS_FORCEFILESYSTEM);
-
-                wil::com_ptr<::IShellItem> videosItem;
-                if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_Videos, KF_FLAG_DEFAULT, nullptr,
-                    IID_IShellItem, (void**)videosItem.put())))
-                    saveDialog->SetDefaultFolder(videosItem.get());
-
-                // Derive suggested filename from source
-                std::wstring suggestedName;
-                {
-                    auto pos = pData->videoPath.find_last_of(L"\\/");
-                    suggestedName = (pos != std::wstring::npos) ? pData->videoPath.substr(pos + 1) : pData->videoPath;
-                    auto dot = suggestedName.find_last_of(L'.');
-                    const wchar_t* suffix = pData->clipBoundaries.empty() ? L"_trimmed" : L"_composed";
-                    if (dot != std::wstring::npos)
-                        suggestedName.insert(dot, suffix);
-                    else
-                        suggestedName += suffix;
-                }
-
-                if (pData->isGif)
-                {
-                    saveDialog->SetDefaultExtension(L".gif");
-                    COMDLG_FILTERSPEC fileTypes[] = { { L"GIF Animation", L"*.gif" } };
-                    saveDialog->SetFileTypes(_countof(fileTypes), fileTypes);
-                }
-                else
-                {
-                    saveDialog->SetDefaultExtension(L".mp4");
-                    COMDLG_FILTERSPEC fileTypes[] = { { L"MP4 Video", L"*.mp4" } };
-                    saveDialog->SetFileTypes(_countof(fileTypes), fileTypes);
-                }
-                saveDialog->SetFileName(suggestedName.c_str());
-                saveDialog->SetTitle(pData->clipBoundaries.empty()
-                    ? L"ZoomIt: Save Trimmed Video As..."
-                    : L"ZoomIt: Save Composed Video As...");
-
-                HRESULT hr = saveDialog->Show(hDlg);
-                if (FAILED(hr))
-                {
-                    // User cancelled save dialog — return to trim editor
-                    return TRUE;
-                }
-
-                wil::com_ptr<::IShellItem> resultItem;
-                THROW_IF_FAILED(saveDialog->GetResult(resultItem.put()));
-                wil::unique_cotaskmem_string savePath;
-                THROW_IF_FAILED(resultItem->GetDisplayName(SIGDN_FILESYSPATH, savePath.put()));
-
-                // Capture what we need before closing the dialog
-                std::wstring videoPath = pData->videoPath;
-                bool isGif = pData->isGif;
-                auto trimStart = pData->trimStart;
-                auto trimEnd = pData->trimEnd;
-                bool hasMultipleClips = !isGif && pData->composition && pData->composition.Clips().Size() > 1;
-                auto composition = hasMultipleClips ? pData->composition : winrt::MediaComposition{ nullptr };
-                std::wstring savePathStr(savePath.get());
-
-                // Close the trim dialog immediately
-                EndDialog(hDlg, IDOK);
-
-                // Perform the trim/render after the dialog is closed
+                pData->standaloneSaveActive = true;
+                auto resetSave = wil::scope_exit([&] { pData->standaloneSaveActive = false; });
                 try
                 {
-                    winrt::IAsyncOperation<winrt::hstring> trimOp{ nullptr };
-                    if (hasMultipleClips)
-                        trimOp = RenderCompositionAsync(composition, trimStart, trimEnd);
-                    else if (isGif)
-                        trimOp = TrimGifAsync(videoPath, trimStart, trimEnd);
+                    auto saveDialog = wil::CoCreateInstance<::IFileSaveDialog>(CLSID_FileSaveDialog);
+
+                    FILEOPENDIALOGOPTIONS options;
+                    if (SUCCEEDED(saveDialog->GetOptions(&options)))
+                        saveDialog->SetOptions(options | FOS_FORCEFILESYSTEM);
+
+                    wil::com_ptr<::IShellItem> videosItem;
+                    if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_Videos, KF_FLAG_DEFAULT, nullptr, IID_IShellItem, (void**)videosItem.put())))
+                        saveDialog->SetDefaultFolder(videosItem.get());
+
+                    // Derive suggested filename from source
+                    std::wstring suggestedName;
+                    {
+                        auto pos = pData->videoPath.find_last_of(L"\\/");
+                        suggestedName = (pos != std::wstring::npos) ? pData->videoPath.substr(pos + 1) : pData->videoPath;
+                        auto dot = suggestedName.find_last_of(L'.');
+                        const wchar_t* suffix = pData->clipBoundaries.empty() ? L"_trimmed" : L"_composed";
+                        if (dot != std::wstring::npos)
+                            suggestedName.insert(dot, suffix);
+                        else
+                            suggestedName += suffix;
+                    }
+
+                    if (pData->isGif)
+                    {
+                        saveDialog->SetDefaultExtension(L".gif");
+                        COMDLG_FILTERSPEC fileTypes[] = { { L"GIF Animation", L"*.gif" } };
+                        saveDialog->SetFileTypes(_countof(fileTypes), fileTypes);
+                    }
                     else
-                        trimOp = TrimVideoAsync(videoPath, trimStart, trimEnd);
-
-                    // Pump messages while waiting for async operation
-                    while (trimOp.Status() == winrt::AsyncStatus::Started)
                     {
-                        MSG msg;
-                        while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
-                        {
-                            TranslateMessage(&msg);
-                            DispatchMessage(&msg);
-                        }
-                        Sleep(10);
+                        saveDialog->SetDefaultExtension(L".mp4");
+                        COMDLG_FILTERSPEC fileTypes[] = { { L"MP4 Video", L"*.mp4" } };
+                        saveDialog->SetFileTypes(_countof(fileTypes), fileTypes);
                     }
+                    saveDialog->SetFileName(suggestedName.c_str());
+                    saveDialog->SetTitle(pData->clipBoundaries.empty() ? L"ZoomIt: Save Trimmed Video As..." : L"ZoomIt: Save Composed Video As...");
 
-                    auto trimmedPath = std::wstring(trimOp.GetResults());
-                    if (trimmedPath.empty())
+                    wil::com_ptr<CTrimFileDialogEvents> events;
+                    events.attach(new CTrimFileDialogEvents());
+                    DWORD cookie;
+                    THROW_IF_FAILED(saveDialog->Advise(events.get(), &cookie));
+                    const HRESULT hr = saveDialog->Show(hDlg);
+                    saveDialog->Unadvise(cookie);
+                    if (FAILED(hr))
                     {
-                        MessageBox(nullptr, L"Failed to trim video.", L"Error", MB_OK | MB_ICONERROR);
+                        // User cancelled save dialog — return to trim editor
                         return TRUE;
                     }
 
-                    // Copy trimmed file to the user-chosen save location
-                    if (!CopyFile(trimmedPath.c_str(), savePathStr.c_str(), FALSE))
-                    {
-                        MessageBox(nullptr, L"Failed to save the trimmed file.", L"Error", MB_OK | MB_ICONERROR);
-                        DeleteFile(trimmedPath.c_str());
-                        return TRUE;
-                    }
+                    wil::com_ptr<::IShellItem> resultItem;
+                    THROW_IF_FAILED(saveDialog->GetResult(resultItem.put()));
+                    wil::unique_cotaskmem_string savePath;
+                    THROW_IF_FAILED(resultItem->GetDisplayName(SIGDN_FILESYSPATH, savePath.put()));
 
-                    // Clean up temp file
-                    DeleteFile(trimmedPath.c_str());
+                    CleanupMediaPlayer(pData);
+                    pData->playbackFile = nullptr;
+                    if (SaveTrimmedVideo(hDlg, pData->videoPath, GetTrimEdits(*pData), savePath.get(), events->Bounds()))
+                        EndDialog(hDlg, IDOK);
                 }
                 catch (...)
                 {
-                    MessageBox(nullptr, L"Failed to trim video.", L"Error", MB_OK | MB_ICONERROR);
+                    RecDiag(L"Trim save failed hr=0x%08X\n", static_cast<uint32_t>(winrt::to_hresult()));
+                    MessageBox(hDlg, L"Failed to save the trimmed video. Your edits have been kept so you can try again.", L"Error", MB_OK | MB_ICONERROR);
                 }
-
                 return TRUE;
             }
 
-            // Trim times are already set by mouse dragging
             EndDialog(hDlg, IDOK);
             return TRUE;
 
         case IDCANCEL:
             pData = reinterpret_cast<TrimDialogData*>(GetWindowLongPtr(hDlg, DWLP_USER));
+            if (pData && pData->standaloneSaveActive)
+            {
+                return TRUE;
+            }
             StopPlayback(hDlg, pData);
             EndDialog(hDlg, IDCANCEL);
             return TRUE;
@@ -6260,224 +6748,522 @@ INT_PTR CALLBACK VideoRecordingSession::TrimDialogProc(HWND hDlg, UINT message, 
     return FALSE;
 }
 
-//----------------------------------------------------------------------------
-//
-// VideoRecordingSession::TrimVideoAsync
-//
-// Performs the actual video trimming operation
-//
-//----------------------------------------------------------------------------
-winrt::IAsyncOperation<winrt::hstring> VideoRecordingSession::TrimVideoAsync(
-    const std::wstring& sourceVideoPath,
-    winrt::TimeSpan trimTimeStart,
-    winrt::TimeSpan trimTimeEnd)
+class TrimCancellation
 {
-    try
+public:
+    bool Requested() const { return m_requested.load(); }
+    int Progress() const { return m_progress->load(); }
+
+    auto ProgressReporter(int start, int end = 99) const
     {
-        // Load the source video file
-        auto sourceFile = co_await winrt::StorageFile::GetFileFromPathAsync(sourceVideoPath);
-
-        // Create a media composition
-        winrt::MediaComposition composition;
-        auto clip = co_await winrt::MediaClip::CreateFromFileAsync(sourceFile);
-
-        // Set the trim times
-        clip.TrimTimeFromStart(trimTimeStart);
-        clip.TrimTimeFromEnd(clip.OriginalDuration() - trimTimeEnd);
-
-        // Add the trimmed clip to the composition
-        composition.Clips().Append(clip);
-
-        // Create output file in temp folder
-        auto tempFolder = co_await winrt::StorageFolder::GetFolderFromPathAsync(
-            std::filesystem::temp_directory_path().wstring());
-        auto zoomitFolder = co_await tempFolder.CreateFolderAsync(
-            L"ZoomIt", winrt::CreationCollisionOption::OpenIfExists);
-
-        // Generate unique filename
-        std::wstring filename = L"zoomit_trimmed_" +
-            std::to_wstring(GetTickCount64()) + L".mp4";
-        auto outputFile = co_await zoomitFolder.CreateFileAsync(
-            filename, winrt::CreationCollisionOption::ReplaceExisting);
-
-        // Render the composition to the output file with fast trimming (no re-encode)
-        auto renderResult = co_await composition.RenderToFileAsync(
-            outputFile, winrt::MediaTrimmingPreference::Fast);
-
-        if (renderResult == winrt::TranscodeFailureReason::None)
-        {
-            co_return winrt::hstring(outputFile.Path());
-        }
-        else
-        {
-            co_return winrt::hstring();
-        }
+        return [progress = m_progress, start, end](auto const&, double percent) {
+            UpdateProgress(*progress, percent, start, end);
+        };
     }
-    catch (...)
+
+    void ReportProgress(double percent, int end = 99)
     {
-        co_return winrt::hstring();
+        UpdateProgress(*m_progress, percent, 0, end);
     }
-}
 
-//----------------------------------------------------------------------------
-//
-// VideoRecordingSession::RenderCompositionAsync
-//
-// Renders a multi-clip composition (used when clips have been appended)
-//
-//----------------------------------------------------------------------------
-winrt::IAsyncOperation<winrt::hstring> VideoRecordingSession::RenderCompositionAsync(
-    winrt::MediaComposition composition,
-    winrt::TimeSpan trimTimeStart,
-    winrt::TimeSpan trimTimeEnd)
-{
-    try
+    void BeginPublish()
     {
-        // Apply trim to the composition by adjusting the first and last clips
-        auto clips = composition.Clips();
-        if (clips.Size() == 0)
-        {
-            co_return winrt::hstring();
-        }
-
-        // Apply trim start to the first clip
-        if (trimTimeStart.count() > 0)
-        {
-            auto firstClip = clips.GetAt(0);
-            auto currentTrimFromStart = firstClip.TrimTimeFromStart();
-            firstClip.TrimTimeFromStart(winrt::TimeSpan{ currentTrimFromStart.count() + trimTimeStart.count() });
-        }
-
-        // Apply trim end: trim from end of the last clip
-        auto totalDuration = composition.Duration();
-        if (trimTimeEnd < totalDuration)
-        {
-            auto lastClip = clips.GetAt(clips.Size() - 1);
-            auto trimFromEnd = winrt::TimeSpan{ totalDuration.count() - trimTimeEnd.count() };
-            auto currentTrimFromEnd = lastClip.TrimTimeFromEnd();
-            lastClip.TrimTimeFromEnd(winrt::TimeSpan{ currentTrimFromEnd.count() + trimFromEnd.count() });
-        }
-
-        // Create output file in temp folder
-        auto tempFolder = co_await winrt::StorageFolder::GetFolderFromPathAsync(
-            std::filesystem::temp_directory_path().wstring());
-        auto zoomitFolder = co_await tempFolder.CreateFolderAsync(
-            L"ZoomIt", winrt::CreationCollisionOption::OpenIfExists);
-
-        std::wstring filename = L"zoomit_composed_" +
-            std::to_wstring(GetTickCount64()) + L".mp4";
-        auto outputFile = co_await zoomitFolder.CreateFileAsync(
-            filename, winrt::CreationCollisionOption::ReplaceExisting);
-
-        auto renderResult = co_await composition.RenderToFileAsync(
-            outputFile, winrt::MediaTrimmingPreference::Fast);
-
-        if (renderResult == winrt::TranscodeFailureReason::None)
-        {
-            co_return winrt::hstring(outputFile.Path());
-        }
-        else
-        {
-            co_return winrt::hstring();
-        }
+        std::lock_guard lock(m_mutex);
+        Check();
+        m_publishing = true;
     }
-    catch (...)
+
+    void Check() const
     {
-        co_return winrt::hstring();
+        if (Requested())
+            throw winrt::hresult_canceled();
     }
-}
 
-winrt::IAsyncOperation<winrt::hstring> VideoRecordingSession::TrimGifAsync(
-    const std::wstring& sourceGifPath,
-    winrt::TimeSpan trimTimeStart,
-    winrt::TimeSpan trimTimeEnd)
-{
-    co_await winrt::resume_background();
-
-    try
+    bool Cancel() noexcept
     {
-        if (trimTimeEnd.count() <= trimTimeStart.count())
+        winrt::agile_ref<winrt::IAsyncInfo> active;
         {
-            co_return winrt::hstring();
+            std::lock_guard lock(m_mutex);
+            if (m_publishing)
+                return false;
+            m_requested.store(true);
+            active = m_active;
         }
-
-        winrt::com_ptr<IWICImagingFactory> factory;
-        winrt::check_hresult(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.put())));
-
-        auto sourceFile = co_await winrt::StorageFile::GetFileFromPathAsync(sourceGifPath);
-        auto sourceStream = co_await sourceFile.OpenAsync(winrt::FileAccessMode::Read);
-
-        winrt::com_ptr<IStream> sourceIStream;
-        winrt::check_hresult(CreateStreamOverRandomAccessStream(winrt::get_unknown(sourceStream), IID_PPV_ARGS(sourceIStream.put())));
-
-        winrt::com_ptr<IWICBitmapDecoder> decoder;
-        winrt::check_hresult(factory->CreateDecoderFromStream(sourceIStream.get(), nullptr, WICDecodeMetadataCacheOnLoad, decoder.put()));
-
-        UINT frameCount = 0;
-        winrt::check_hresult(decoder->GetFrameCount(&frameCount));
-        if (frameCount == 0)
-        {
-            co_return winrt::hstring();
-        }
-
-        // Prepare output file
-        auto tempFolder = co_await winrt::StorageFolder::GetFolderFromPathAsync(std::filesystem::temp_directory_path().wstring());
-        auto zoomitFolder = co_await tempFolder.CreateFolderAsync(L"ZoomIt", winrt::CreationCollisionOption::OpenIfExists);
-        std::wstring filename = L"zoomit_trimmed_" + std::to_wstring(GetTickCount64()) + L".gif";
-        auto outputFile = co_await zoomitFolder.CreateFileAsync(filename, winrt::CreationCollisionOption::ReplaceExisting);
-        auto outputStream = co_await outputFile.OpenAsync(winrt::FileAccessMode::ReadWrite);
-
-        winrt::com_ptr<IStream> outputIStream;
-        winrt::check_hresult(CreateStreamOverRandomAccessStream(winrt::get_unknown(outputStream), IID_PPV_ARGS(outputIStream.put())));
-
-        winrt::com_ptr<IWICBitmapEncoder> encoder;
-        winrt::check_hresult(factory->CreateEncoder(GUID_ContainerFormatGif, nullptr, encoder.put()));
-        winrt::check_hresult(encoder->Initialize(outputIStream.get(), WICBitmapEncoderNoCache));
-
-        // Try to set looping metadata
         try
         {
-            winrt::com_ptr<IWICMetadataQueryWriter> encoderMetadataWriter;
-            if (SUCCEEDED(encoder->GetMetadataQueryWriter(encoderMetadataWriter.put())) && encoderMetadataWriter)
-            {
-                PROPVARIANT prop{};
-                PropVariantInit(&prop);
-                prop.vt = VT_UI1 | VT_VECTOR;
-                prop.caub.cElems = 11;
-                prop.caub.pElems = static_cast<UCHAR*>(CoTaskMemAlloc(11));
-                if (prop.caub.pElems)
-                {
-                    memcpy(prop.caub.pElems, "NETSCAPE2.0", 11);
-                    encoderMetadataWriter->SetMetadataByName(L"/appext/application", &prop);
-                }
-                PropVariantClear(&prop);
+            if (active)
+                active.get().Cancel();
+        }
+        catch (...) {}
+        return true;
+    }
 
-                PropVariantInit(&prop);
-                prop.vt = VT_UI1 | VT_VECTOR;
-                prop.caub.cElems = 5;
-                prop.caub.pElems = static_cast<UCHAR*>(CoTaskMemAlloc(5));
-                if (prop.caub.pElems)
-                {
-                    prop.caub.pElems[0] = 3;
-                    prop.caub.pElems[1] = 1;
-                    prop.caub.pElems[2] = 0;
-                    prop.caub.pElems[3] = 0;
-                    prop.caub.pElems[4] = 0;
-                    encoderMetadataWriter->SetMetadataByName(L"/appext/data", &prop);
-                }
-                PropVariantClear(&prop);
+    template<typename Operation>
+    auto Track(const Operation& operation)
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            m_active = winrt::agile_ref(operation.template as<winrt::IAsyncInfo>());
+        }
+        if (Requested())
+            Cancel();
+        return wil::scope_exit([this] {
+            std::lock_guard lock(m_mutex);
+            m_active = {};
+        });
+    }
+
+private:
+    static void UpdateProgress(std::atomic<int>& progress, double percent, int start, int end)
+    {
+        if (!std::isfinite(percent))
+            return;
+        const int position = start + static_cast<int>((end - start) * std::clamp(percent, 0.0, 100.0) / 100.0);
+        auto previous = progress.load();
+        while (position > previous && !progress.compare_exchange_weak(previous, position))
+        {
+        }
+    }
+
+    std::atomic<bool> m_requested{ false };
+    std::shared_ptr<std::atomic<int>> m_progress = std::make_shared<std::atomic<int>>(0);
+    std::mutex m_mutex;
+    winrt::agile_ref<winrt::IAsyncInfo> m_active;
+    bool m_publishing{ false };
+};
+
+struct TrimSaveJob
+{
+    std::function<void(TrimCancellation&)> render;
+    RECT saveDialogBounds{};
+    TrimCancellation cancellation;
+    std::thread worker;
+    std::atomic<bool> done{ false };
+    HRESULT error{ S_OK };
+    bool closing{ false };
+    int displayedProgress{ 0 };
+
+    static void CenterOnSaveDialog(HWND dialog, const RECT& anchor)
+    {
+        RECT bounds{};
+        if (IsRectEmpty(&anchor) || !GetWindowRect(dialog, &bounds))
+            return;
+
+        const LONG width = bounds.right - bounds.left;
+        const LONG height = bounds.bottom - bounds.top;
+        LONG x = anchor.left + (anchor.right - anchor.left - width) / 2;
+        LONG y = anchor.top + (anchor.bottom - anchor.top - height) / 2;
+        MONITORINFO monitor{ sizeof(monitor) };
+        if (GetMonitorInfo(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor))
+        {
+            const auto& work = monitor.rcWork;
+            x = std::clamp(x, work.left, (std::max)(work.left, work.right - width));
+            y = std::clamp(y, work.top, (std::max)(work.top, work.bottom - height));
+        }
+        SetWindowPos(dialog, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    static HRESULT CALLBACK OnProgress(HWND dialog, UINT message, WPARAM button, LPARAM, LONG_PTR data)
+    {
+        auto& job = *reinterpret_cast<TrimSaveJob*>(data);
+        if (message == TDN_CREATED)
+        {
+            CenterOnSaveDialog(dialog, job.saveDialogBounds);
+            try
+            {
+                job.worker = std::thread([&job] {
+                    try
+                    {
+                        winrt::init_apartment();
+                        auto uninit = wil::scope_exit([] { winrt::uninit_apartment(); });
+                        job.render(job.cancellation);
+                    }
+                    catch (...)
+                    {
+                        job.error = winrt::to_hresult();
+                    }
+                    job.done.store(true);
+                });
             }
+            catch (...)
+            {
+                job.error = winrt::to_hresult();
+                job.done.store(true);
+            }
+        }
+        else if (message == TDN_BUTTON_CLICKED && button == IDCANCEL && !job.closing)
+        {
+            if (job.cancellation.Cancel())
+                SendMessage(dialog, TDM_SET_ELEMENT_TEXT, TDE_CONTENT,
+                            reinterpret_cast<LPARAM>(L"Canceling save..."));
+            SendMessage(dialog, TDM_ENABLE_BUTTON, IDCANCEL, FALSE);
+            return S_FALSE;
+        }
+        else if (message == TDN_TIMER)
+        {
+            const bool done = job.done.load();
+            const int position = job.cancellation.Progress();
+            if (position != job.displayedProgress)
+            {
+                job.displayedProgress = position;
+                SendMessage(dialog, TDM_SET_PROGRESS_BAR_POS, position, 0);
+            }
+            if (done)
+            {
+                job.closing = true;
+                SendMessage(dialog, TDM_ENABLE_BUTTON, IDCANCEL, TRUE);
+                SendMessage(dialog, TDM_CLICK_BUTTON, IDCANCEL, 0);
+            }
+        }
+        return S_OK;
+    }
+};
+
+//----------------------------------------------------------------------------
+//
+// RenderCompositionToFileAsync
+//
+// Renders a MediaComposition to outputFile. It first tries the high-level
+// MediaComposition::RenderToFileAsync. That works for externally authored MP4s,
+// but throws 0xC00DA7FC ("Stream is not in a state to handle the request") on the
+// MP4s ZoomIt's live MediaTranscoder recording pipeline produces: those are
+// *fragmented* MP4s (moof/mdat) that MediaSource can play (so preview works) but
+// that MediaClip/MediaComposition cannot randomly seek for transcode/render.
+//
+// On failure it remuxes the recording into a standard (seekable) MP4 using a
+// MediaSource-based file transcode — PrepareFileTranscodeAsync uses the same
+// tolerant reader the preview does, so it can read the fragmented input — then
+// rebuilds the composition (preserving every clip's trim points, i.e. interior
+// deletes and the outer trim) against the clean file and renders that. Output
+// resolution is taken from the source file's video properties so arbitrary
+// crop-region dimensions are preserved.
+//
+//----------------------------------------------------------------------------
+static winrt::IAsyncOperation<winrt::hstring> RenderCompositionToFileAsync(
+    winrt::MediaComposition composition,
+    winrt::StorageFile outputFile,
+    const std::wstring& sourceVideoPath,
+    TrimCancellation& cancellation)
+{
+    cancellation.Check();
+    // Attempt 1: high-level render (preferred, no forced re-encode profile).
+    RecDiag(L"RenderToFile: attempt1 high-level RenderToFileAsync (clips=%u)...\n",
+            composition ? composition.Clips().Size() : 0u);
+    try
+    {
+        auto render = composition.RenderToFileAsync(
+            outputFile, winrt::MediaTrimmingPreference::Precise);
+        render.Progress(cancellation.ProgressReporter(0, 95));
+        auto tracked = cancellation.Track(render);
+        auto renderResult = co_await render;
+        RecDiag(L"RenderToFile: attempt1 result=%d\n", static_cast<int>(renderResult));
+        if (renderResult == winrt::TranscodeFailureReason::None)
+        {
+            co_return winrt::hstring(outputFile.Path());
+        }
+    }
+    catch (const winrt::hresult_error& e)
+    {
+        RecDiag(L"RenderToFile: attempt1 threw hr=0x%08X (expected on fragmented MP4)\n",
+                static_cast<uint32_t>(e.code()));
+    }
+    cancellation.Check();
+    winrt::MediaClip originalClip{ nullptr };
+    for (const auto& clip : composition.Clips())
+    {
+        if (clip.UserData().HasKey(kOriginalTrimSource))
+        {
+            originalClip = clip;
+            break;
+        }
+    }
+    if (!originalClip)
+        co_return winrt::hstring();
+
+    // Divide the remaining range between the fallback's transcode and render.
+    const int fallbackStart = cancellation.Progress();
+    const int fallbackMid = fallbackStart + (99 - fallbackStart) / 2;
+    // Attempt 2: remux the fragmented recording into a standard MP4, then rebuild
+    // the composition against it and render.
+    //
+    // Every sub-step here can fail *transiently* in the moments right after
+    // recording, each previously aborting the trim with a spurious "Failed to trim
+    // video":
+    //   * Media Foundation releases the preview's source-file handle/decoder
+    //     asynchronously on a worker thread, so an immediate read can throw E_FAIL
+    //     (0x80004005) or leave PrepareFileTranscodeAsync briefly unable to transcode.
+    //   * The shell video-property handler may not have parsed the freshly written
+    //     fragmented MP4 yet, sporadically reporting 0x0 dimensions.
+    // These are all timing races, so retry the whole remux with a short backoff and
+    // only report failure once the pipeline has genuinely had time to settle.
+    constexpr int kRemuxMaxAttempts = 5;
+    for (int remuxAttempt = 0; remuxAttempt < kRemuxMaxAttempts; ++remuxAttempt)
+    {
+        // Back off before every retry (co_await is not permitted inside a catch).
+        if (remuxAttempt > 0)
+        {
+            co_await winrt::resume_after(std::chrono::milliseconds(250));
+        }
+        cancellation.Check();
+
+        std::wstring remuxPath;
+        auto cleanup = wil::scope_exit([&] {
+            if (!remuxPath.empty())
+                DeleteFile(remuxPath.c_str());
+        });
+        try
+        {
+            auto sourceFile = co_await winrt::StorageFile::GetFileFromPathAsync(sourceVideoPath);
+
+            // Resolution: prefer the composition clip's own encoding properties. They
+            // come straight from the capture pipeline and are reliable, whereas the
+            // fragmented recording MP4's shell metadata sometimes fails to parse right
+            // after capture and returns 0x0 (a sporadic cause of trim failures). Fall
+            // back to the shell video properties only if the clip exposes none.
+            uint32_t width = 0, height = 0;
+            try
+            {
+                auto clipProps = originalClip.GetVideoEncodingProperties();
+                if (clipProps)
+                {
+                    width = clipProps.Width();
+                    height = clipProps.Height();
+                }
+            }
+            catch (...)
+            {
+            }
+
+            if (width == 0 || height == 0)
+            {
+                try
+                {
+                    auto videoProps = co_await sourceFile.Properties().GetVideoPropertiesAsync();
+                    width = static_cast<uint32_t>(videoProps.Width());
+                    height = static_cast<uint32_t>(videoProps.Height());
+                }
+                catch (...)
+                {
+                }
+            }
+
+            if (width == 0 || height == 0)
+            {
+                RecDiag(L"RenderToFile: remux attempt %d — dimensions unresolved (0x0), retrying\n", remuxAttempt);
+                continue; // Dimensions not resolvable yet — back off and retry.
+            }
+
+            RecDiag(L"RenderToFile: remux attempt %d — dims=%ux%u, transcoding...\n", remuxAttempt, width, height);
+
+            auto profile = winrt::MediaEncodingProfile();
+            profile.Container().Subtype(L"MPEG4");
+            auto video = profile.Video();
+            video.Subtype(L"H264");
+            video.Width(width);
+            video.Height(height);
+            video.Bitrate(static_cast<uint32_t>(width * height * 30.0 * 2 * 0.07));
+            // Avoid CBR frame skipping on re-encode (see recording profile).
+            video.Properties().Insert(winrt::guid{ GUID{ STATIC_CODECAPI_AVEncCommonRateControlMode } },
+                winrt::Windows::Foundation::PropertyValue::CreateUInt32(eAVEncCommonRateControlMode_UnconstrainedVBR));
+            video.FrameRate().Numerator(30);
+            video.FrameRate().Denominator(1);
+            video.PixelAspectRatio().Numerator(1);
+            video.PixelAspectRatio().Denominator(1);
+            profile.Video(video);
+            profile.Audio(winrt::AudioEncodingProperties::CreateAac(44100, 2, 96000));
+
+            auto tempFolder = co_await winrt::StorageFolder::GetFolderFromPathAsync(
+                std::filesystem::temp_directory_path().wstring());
+            auto zoomitFolder = co_await tempFolder.CreateFolderAsync(
+                L"ZoomIt", winrt::CreationCollisionOption::OpenIfExists);
+            GUID id{};
+            winrt::check_hresult(CoCreateGuid(&id));
+            auto remuxName = L"zoomit_remux_" + std::wstring(winrt::to_hstring(winrt::guid{ id })) + L".mp4";
+            auto remuxFile = co_await zoomitFolder.CreateFileAsync(
+                remuxName, winrt::CreationCollisionOption::FailIfExists);
+            remuxPath = remuxFile.Path();
+
+            // File-to-file transcode via a MediaSource reader (tolerates fragmented MP4),
+            // writing to a seekable StorageFile which yields a standard, indexed MP4.
+            winrt::MediaTranscoder remuxer;
+            remuxer.HardwareAccelerationEnabled(true);
+            cancellation.Check();
+            winrt::Windows::Media::Transcoding::PrepareTranscodeResult prepared{ nullptr };
+            {
+                auto remuxPrepare = remuxer.PrepareFileTranscodeAsync(sourceFile, remuxFile, profile);
+                auto tracked = cancellation.Track(remuxPrepare);
+                prepared = co_await remuxPrepare;
+            }
+            if (!prepared.CanTranscode())
+            {
+                RecDiag(L"RenderToFile: remux attempt %d — CanTranscode()=false, retrying\n", remuxAttempt);
+                continue; // Transcoder not ready yet — back off and retry.
+            }
+            {
+                auto transcode = prepared.TranscodeAsync();
+                transcode.Progress(cancellation.ProgressReporter(fallbackStart, fallbackMid));
+                auto tracked = cancellation.Track(transcode);
+                co_await transcode;
+            }
+
+            // Only substitute clips from this recording. Appends and transitions
+            // must retain their own source, even when the recording needs remuxing.
+            winrt::MediaComposition rebuilt;
+            for (auto&& origClip : composition.Clips())
+            {
+                cancellation.Check();
+                if (origClip.UserData().HasKey(kOriginalTrimSource))
+                {
+                    auto newClip = co_await winrt::MediaClip::CreateFromFileAsync(remuxFile);
+                    newClip.TrimTimeFromStart(origClip.TrimTimeFromStart());
+                    newClip.TrimTimeFromEnd(origClip.TrimTimeFromEnd());
+                    rebuilt.Clips().Append(newClip);
+                }
+                else
+                {
+                    rebuilt.Clips().Append(origClip.Clone());
+                }
+            }
+
+            auto render = rebuilt.RenderToFileAsync(
+                outputFile, winrt::MediaTrimmingPreference::Precise);
+            render.Progress(cancellation.ProgressReporter(fallbackMid));
+            auto tracked = cancellation.Track(render);
+            auto renderResult = co_await render;
+
+            RecDiag(L"RenderToFile: remux attempt %d — final render result=%d\n",
+                    remuxAttempt, static_cast<int>(renderResult));
+            if (renderResult == winrt::TranscodeFailureReason::None)
+            {
+                co_return winrt::hstring(outputFile.Path());
+            }
+            continue; // Render reported a failure reason — back off and retry.
+        }
+        catch (const winrt::hresult_error& e)
+        {
+            RecDiag(L"RenderToFile: remux attempt %d threw hr=0x%08X\n",
+                    remuxAttempt, static_cast<uint32_t>(e.code()));
+            cancellation.Check();
+            // Transient MF teardown race — fall through to the next attempt.
         }
         catch (...)
         {
-            // Loop metadata is optional; continue without failing
+            RecDiag(L"RenderToFile: remux attempt %d threw unknown exception\n", remuxAttempt);
+            cancellation.Check();
+            // Fall through to the next attempt.
         }
+    }
 
-        int64_t cumulativeTicks = 0;
-        bool wroteFrame = false;
+    RecDiag(L"RenderToFile: all %d remux attempts exhausted -> returning empty\n", kRemuxMaxAttempts);
+    co_return winrt::hstring();
+}
 
-        for (UINT i = 0; i < frameCount; ++i)
+static winrt::IAsyncOperation<winrt::hstring> RenderCompositionAsync(
+    winrt::MediaComposition composition,
+    winrt::TimeSpan trimTimeStart,
+    winrt::TimeSpan trimTimeEnd,
+    const std::wstring& sourceVideoPath,
+    const winrt::StorageFile& outputFile,
+    TrimCancellation& cancellation)
+{
+    auto clips = composition.Clips();
+    winrt::TimeSpan clipStart{};
+    for (uint32_t i = 0; i < clips.Size();)
+    {
+        cancellation.Check();
+        auto clip = clips.GetAt(i);
+        const auto clipEnd = clipStart + clip.TrimmedDuration();
+        const auto start = (std::max)(clipStart, trimTimeStart);
+        const auto end = (std::min)(clipEnd, trimTimeEnd);
+        if (start >= end)
+            clips.RemoveAt(i);
+        else
         {
+            clip.TrimTimeFromStart(clip.TrimTimeFromStart() + (start - clipStart));
+            clip.TrimTimeFromEnd(clip.TrimTimeFromEnd() + (clipEnd - end));
+            ++i;
+        }
+        clipStart = clipEnd;
+    }
+    if (clips.Size() == 0)
+        co_return winrt::hstring();
+    co_return co_await RenderCompositionToFileAsync(composition, outputFile, sourceVideoPath, cancellation);
+}
+
+static winrt::IAsyncOperation<winrt::hstring> TrimGifAsync(
+    const std::wstring& sourceGifPath,
+    const VideoRecordingSession::TrimEdits& edits,
+    const winrt::StorageFile& outputFile,
+    TrimCancellation& cancellation)
+{
+    cancellation.Check();
+    const auto trimTimeStart = edits.trimStart;
+    const auto trimTimeEnd = edits.trimEnd;
+
+    winrt::com_ptr<IWICImagingFactory> factory;
+    winrt::check_hresult(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.put())));
+
+    auto outputStream = co_await outputFile.OpenAsync(winrt::FileAccessMode::ReadWrite);
+
+    winrt::com_ptr<IStream> outputIStream;
+    winrt::check_hresult(CreateStreamOverRandomAccessStream(winrt::get_unknown(outputStream), IID_PPV_ARGS(outputIStream.put())));
+
+    winrt::com_ptr<IWICBitmapEncoder> encoder;
+    winrt::check_hresult(factory->CreateEncoder(GUID_ContainerFormatGif, nullptr, encoder.put()));
+    winrt::check_hresult(encoder->Initialize(outputIStream.get(), WICBitmapEncoderNoCache));
+
+    // Try to set looping metadata
+    try
+    {
+        winrt::com_ptr<IWICMetadataQueryWriter> encoderMetadataWriter;
+        if (SUCCEEDED(encoder->GetMetadataQueryWriter(encoderMetadataWriter.put())) && encoderMetadataWriter)
+        {
+            PROPVARIANT prop{};
+            PropVariantInit(&prop);
+            prop.vt = VT_UI1 | VT_VECTOR;
+            prop.caub.cElems = 11;
+            prop.caub.pElems = static_cast<UCHAR*>(CoTaskMemAlloc(11));
+            if (prop.caub.pElems)
+            {
+                memcpy(prop.caub.pElems, "NETSCAPE2.0", 11);
+                encoderMetadataWriter->SetMetadataByName(L"/appext/application", &prop);
+            }
+            PropVariantClear(&prop);
+
+            PropVariantInit(&prop);
+            prop.vt = VT_UI1 | VT_VECTOR;
+            prop.caub.cElems = 5;
+            prop.caub.pElems = static_cast<UCHAR*>(CoTaskMemAlloc(5));
+            if (prop.caub.pElems)
+            {
+                prop.caub.pElems[0] = 3;
+                prop.caub.pElems[1] = 1;
+                prop.caub.pElems[2] = 0;
+                prop.caub.pElems[3] = 0;
+                prop.caub.pElems[4] = 0;
+                encoderMetadataWriter->SetMetadataByName(L"/appext/data", &prop);
+            }
+            PropVariantClear(&prop);
+        }
+    }
+    catch (...)
+    {
+        // Loop metadata is optional; continue without failing
+    }
+
+    int64_t cumulativeTicks = 0;
+    bool wroteFrame = false;
+    auto writeFrames = [&](const std::wstring& path) {
+        cancellation.Check();
+        winrt::com_ptr<IWICBitmapDecoder> decoder;
+        winrt::check_hresult(factory->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.put()));
+        UINT frameCount = 0;
+        winrt::check_hresult(decoder->GetFrameCount(&frameCount));
+
+        for (UINT i = 0; i < frameCount && cumulativeTicks < trimTimeEnd.count(); ++i)
+        {
+            cancellation.Check();
             winrt::com_ptr<IWICBitmapFrameDecode> frame;
             if (FAILED(decoder->GetFrame(i, frame.put())))
             {
@@ -6510,7 +7296,7 @@ winrt::IAsyncOperation<winrt::hstring> VideoRecordingSession::TrimGifAsync(
             {
             }
 
-            if (delayCs == 0)
+            if (delayCs < kGifBrowserFixupThreshold)
             {
                 delayCs = kGifDefaultDelayCs;
             }
@@ -6578,19 +7364,117 @@ winrt::IAsyncOperation<winrt::hstring> VideoRecordingSession::TrimGifAsync(
 
             winrt::check_hresult(frameEncode->Commit());
             wroteFrame = true;
+            cancellation.ReportProgress(100.0 * (visibleEnd - trimTimeStart.count()) /
+                                        (trimTimeEnd - trimTimeStart).count());
         }
+    };
 
-        winrt::check_hresult(encoder->Commit());
-
-        if (!wroteFrame)
-        {
-            co_return winrt::hstring();
-        }
-
-        co_return winrt::hstring(outputFile.Path());
+    writeFrames(sourceGifPath);
+    for (const auto& path : edits.appendedGifs)
+    {
+        if (cumulativeTicks >= trimTimeEnd.count())
+            break;
+        writeFrames(path);
     }
-    catch (...)
+
+    if (!wroteFrame)
     {
         co_return winrt::hstring();
     }
+
+    cancellation.Check();
+    winrt::check_hresult(encoder->Commit());
+    co_return winrt::hstring(outputFile.Path());
+}
+
+bool VideoRecordingSession::SaveTrimmedVideo(HWND owner, const std::wstring& sourcePath, const TrimEdits& edits,
+                                            const std::wstring& destination, const RECT& saveDialogBounds)
+{
+    GUID id{};
+    THROW_IF_FAILED(CoCreateGuid(&id));
+    const bool isGif = IsGifPath(sourcePath);
+    const auto folder = std::filesystem::path(destination).parent_path();
+    const std::wstring name = L"zoomit_save_" + std::wstring(winrt::to_hstring(winrt::guid{ id })) +
+                              (isGif ? L".gif" : L".mp4");
+    const auto stagedPath = folder / name;
+    auto cleanup = wil::scope_exit([&] { DeleteFile(stagedPath.c_str()); });
+
+    const auto writeStagingFile = [&](TrimCancellation& cancellation) {
+        cancellation.Check();
+        if (!edits.NeedsRender())
+        {
+            const auto updateCopy = [](LARGE_INTEGER total, LARGE_INTEGER copied, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID data) -> DWORD {
+                auto& progress = *static_cast<TrimCancellation*>(data);
+                if (progress.Requested())
+                    return PROGRESS_CANCEL;
+                if (total.QuadPart > 0)
+                    progress.ReportProgress(100.0 * copied.QuadPart / total.QuadPart);
+                return PROGRESS_CONTINUE;
+            };
+            THROW_IF_WIN32_BOOL_FALSE(CopyFileEx(sourcePath.c_str(), stagedPath.c_str(), updateCopy, &cancellation, nullptr, COPY_FILE_FAIL_IF_EXISTS));
+            return;
+        }
+
+        auto outputFolder = winrt::StorageFolder::GetFolderFromPathAsync(folder.wstring()).get();
+        auto output = outputFolder.CreateFileAsync(name, winrt::CreationCollisionOption::FailIfExists).get();
+        cancellation.Check();
+        winrt::hstring result;
+        if (isGif)
+        {
+            result = TrimGifAsync(sourcePath, edits, output, cancellation).get();
+        }
+        else
+        {
+            auto composition = edits.composition ? edits.composition.Clone() : winrt::MediaComposition{};
+            if (!edits.composition)
+            {
+                auto source = winrt::StorageFile::GetFileFromPathAsync(sourcePath).get();
+                auto clip = winrt::MediaClip::CreateFromFileAsync(source).get();
+                clip.UserData().Insert(kOriginalTrimSource, L"1");
+                composition.Clips().Append(clip);
+            }
+            result = RenderCompositionAsync(composition, edits.trimStart, edits.trimEnd, sourcePath, output, cancellation).get();
+        }
+        THROW_HR_IF(E_FAIL, result.empty());
+    };
+
+    TrimSaveJob job;
+    job.saveDialogBounds = saveDialogBounds;
+    job.render = [&](TrimCancellation& cancellation) {
+        writeStagingFile(cancellation);
+        // Once replacement starts, a late Cancel cannot undo the published file.
+        cancellation.BeginPublish();
+        for (int attempt = 0;; ++attempt)
+        {
+            if (MoveFileEx(stagedPath.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                break;
+            const auto error = GetLastError();
+            if (attempt >= 4 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED))
+                THROW_WIN32(error);
+            Sleep(100);
+        }
+        cancellation.ReportProgress(100, 100);
+    };
+
+    TASKDIALOGCONFIG config{};
+    config.cbSize = sizeof(config);
+    config.hwndParent = owner;
+    config.dwFlags = TDF_SHOW_PROGRESS_BAR | TDF_CALLBACK_TIMER | TDF_POSITION_RELATIVE_TO_WINDOW;
+    config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    config.pszWindowTitle = L"ZoomIt";
+    const auto savingText = L"Saving " + std::filesystem::path(destination).filename().wstring() + L"...";
+    config.pszContent = savingText.c_str();
+    config.pfCallback = TrimSaveJob::OnProgress;
+    config.lpCallbackData = reinterpret_cast<LONG_PTR>(&job);
+    const HRESULT hr = TaskDialogIndirect(&config, nullptr, nullptr, nullptr);
+    if (FAILED(hr))
+        job.cancellation.Cancel();
+    if (job.worker.joinable())
+        job.worker.join();
+    THROW_IF_FAILED(hr);
+    if (job.cancellation.Requested())
+        return false;
+    THROW_IF_FAILED(job.error);
+
+    return true;
 }
